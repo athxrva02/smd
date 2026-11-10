@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/smd-types", "crates/smd-text", "crates/smd-markdown", "crates/smd-store", "crates/smd-core"]
+members = [
+    "crates/smd-types",
+    "crates/smd-text",
+    "crates/smd-markdown",
+    "crates/smd-store",
+    "crates/smd-core",
+    "crates/smd-cli",
+]
 
 [workspace.package]
 version = "0.1.0"

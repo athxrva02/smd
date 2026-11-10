@@ -502,6 +502,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
+name = "smd-cli"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "smd-core",
+ "smd-markdown",
+ "smd-store",
+ "smd-types",
+ "tempfile",
+]
+
+[[package]]
 name = "smd-core"
 version = "0.1.0"
 dependencies = [
