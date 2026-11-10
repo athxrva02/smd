@@ -1,14 +1,16 @@
 # SMD — Scalable Markdown
 
-SMD preserves ordinary Markdown while providing versioned partial reads, stable block identities, context-dependent transactions, and durable history for agents and humans.
+SMD is an experimental Rust project for making ordinary Markdown work reliably across many agents. The goal is to keep familiar `.md` files while adding stable block identities, versioned partial reads, context-dependent transactions, and durable history.
 
 **Status:** initial Rust reference implementation, specification draft 0.1. Source inspection and a transaction demo work locally. The production durable authority and performance gates are still under development; see [implementation status](planning/STATUS.md).
 
 ## Try the implementation
 
-The repository pins Rust 1.93.0 and its dependencies. Install Rust through rustup, then run:
+The repository pins Rust 1.93.0 and its dependencies. Install [Rust through rustup](https://rustup.rs/), clone the repository with an authorized GitHub account, then run:
 
 ```sh
+git clone git@github.com:athxrva02/smd.git
+cd smd
 cargo run --locked --bin smd -- demo
 cargo run --locked --bin smd -- inspect README.md
 cargo run --locked --bin smd -- outline README.md
@@ -18,6 +20,40 @@ cargo test --workspace --locked
 ```
 
 `demo` shows a stale requirement blocking a dependent edit, a corrected proposal, and an idempotent retry. It runs entirely in memory. File commands are read-only; parser node numbers are local, not persistent block IDs. `doctor` creates a temporary database and verifies the bundled SQLite configuration; it does not initialize a persistent SMD workspace. Output previews are explicitly marked when truncated.
+
+## What works today
+
+| Component | Current capability |
+| --- | --- |
+| Markdown adapter | Exact-source CommonMark parsing, block and outline views, reference definitions, and safe UTF-8/CRLF byte ranges |
+| Reference engine | Pinned snapshot contexts, observed read dependencies, nine mutation operations, atomic in-memory acceptance, and retry outcomes |
+| Source buffer | Immutable pieces that share unchanged source allocations |
+| SQLite probe | Checks the bundled SQLite version, WAL and durability settings, and basic commit/rollback/reopen behavior |
+| CLI | Read-only inspection and source reads, transaction demonstration, and temporary database diagnostics |
+
+The local milestone has 67 tests, including checks over 652 pinned CommonMark examples. CI is configured for Linux and macOS. The persistent SMD store, daemon/MCP service, file projection, balanced source tree, and production load/recovery campaigns remain unfinished. No scalability or latency target is claimed as achieved.
+
+## Why context-dependent edits?
+
+Two agents can edit different paragraphs without a textual conflict while still producing an inconsistent document. For example, one agent may change a timeout requirement from 30 seconds to 5 seconds while another writes a runbook using the old value. SMD's reference engine records what the second agent read and rejects its proposal when that premise changes.
+
+The intended architecture combines immutable snapshots for reads with an authoritative durable commit path. The current in-memory model establishes expected behavior before that production path is built.
+
+## Repository layout
+
+```text
+crates/
+  smd-types/       IDs, revisions, paths, coordinates, and limits
+  smd-text/        Shared-source piece buffer
+  smd-markdown/    Exact-source parser and document views
+  smd-store/       SQLite configuration probe
+  smd-core/        Sequential transaction reference model
+  smd-cli/         Inspection tools and demonstration
+spec/             Core/protocol/storage specifications and wire schemas
+planning/         Implementation sequence, decisions, status, and release gates
+tests/fixtures/   Pinned, attributed conformance data
+tools/            Specification checks and locked Python tooling
+```
 
 ## Design and specification
 
