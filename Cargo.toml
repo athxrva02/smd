@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/smd-types", "crates/smd-text", "crates/smd-markdown", "crates/smd-store"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive", "rc"] }
+serde_json = "=1.0.154"
+uuid = { version = "=1.29.2", features = ["v4", "serde"] }
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "backup"] }
+arc-swap = "=1.9.4"
+imbl = "=7.0.2"
+sha2 = "=0.11.1"
+tempfile = "=3.27.0"
+proptest = "=1.12.0"
+smd-types = { path = "crates/smd-types", version = "=0.1.0" }
+smd-text = { path = "crates/smd-text", version = "=0.1.0" }
+smd-markdown = { path = "crates/smd-markdown", version = "=0.1.0" }
+smd-store = { path = "crates/smd-store", version = "=0.1.0" }
+smd-core = { path = "crates/smd-core", version = "=0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
