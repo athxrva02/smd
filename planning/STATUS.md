@@ -1,6 +1,6 @@
 # Implementation status
 
-This file describes implemented behavior, separately from the proposed release contract. The project is pre-release. No performance, distributed-concurrency, or power-loss readiness claim has been established.
+This file describes implemented behavior, separately from the proposed release contract. The project is pre-release. No production performance, distributed-concurrency, or power-loss readiness claim has been established.
 
 ## Available components
 
@@ -8,7 +8,7 @@ This file describes implemented behavior, separately from the proposed release c
 | --- | --- | --- |
 | `smd-types` | Strict UUID/revision/path/range types, limits and errors | Lexical paths are not a filesystem sandbox |
 | `smd-markdown` | Full CommonMark parse, exact source, block/outline/reference views, coverage partitions | Parser node numbers are local; GFM/incremental parsing are not enabled |
-| `smd-text` | Persistent AVL piece tree, byte/piece aggregates, path-copy splits/joins, shared snapshots, bounded reads, validated simultaneous splices, streaming export | Standalone primitive; line/position indexes, hashes and object encoding remain outstanding |
+| `smd-text` | Persistent AVL piece tree, byte/piece/line aggregates, indexed coordinate conversion, path-copy splits/joins, shared snapshots, bounded reads, validated simultaneous splices, streaming export, unique retained-memory diagnostics | Standalone primitive; identity/interval position indexes, hashes and object encoding remain outstanding |
 | `smd-store` | Bundled patched SQLite configuration probe, effective pragma checks, transaction/reopen smoke tests | Does not persist SMD documents, identities, proposals or accepted state |
 | `smd-core` | Sequential in-memory reference model, snapshot contexts, observed dependencies, proposals, nine mutation shapes, conflict handling and retry outcomes | No disk durability, daemon/parallel commit path, signed/expiring tickets, or complete retention policy |
 | `smd-cli` | Source inspection/outline/range read, reference transaction demo, temporary SQLite diagnostic | File tools are read-only; no persistent workspace editing interface |
@@ -33,12 +33,24 @@ The SQLite smoke test proves configured settings and ordinary commit/rollback/re
 
 The source primitive now uses an immutable AVL tree instead of copying every piece descriptor on each edit. Single splices copy tree paths and inserted source; unchanged subtrees remain shared. Batch edits retain original-coordinate semantics. Reads borrow single-leaf ranges or copy only the selected bytes across leaves; `write_to` streams exact bytes and propagates writer errors without flattening. Empty edits retain the original root. Leaves are not automatically coalesced, so piece count may grow with edit history; memory/fragmentation budgets and measurements remain future work.
 
-The workspace now has 76 tests (12 source-tree tests). New coverage includes tree balance and aggregate invariants, split/join checks at every byte of a fragmented source, path-sharing checks on 8,192 pieces, reclamation after the last old snapshot drops, partial/failing writers, fragmented editing, and simultaneous Unicode batches against flat strings. Both text property tests pass 4,096 cases. These are correctness and structural complexity checks, not measured end-to-end latency/scalability results.
+At this milestone the workspace had 76 tests (12 source-tree tests). New coverage includes tree balance and aggregate invariants, split/join checks at every byte of a fragmented source, path-sharing checks on 8,192 pieces, reclamation after the last old snapshot drops, partial/failing writers, fragmented editing, and simultaneous Unicode batches against flat strings. Both text property tests pass 4,096 cases. These are correctness and structural complexity checks, not measured end-to-end latency/scalability results.
 
-The sequential reference engine remains deliberately independent and uses full source clones/parses. W03 is only partially implemented: line aggregates, persistent identity/interval indexes, suffix position updates, deterministic object encoding/hashes, and allocation/retained-byte instrumentation still remain. No durable authority is introduced by this increment.
+The sequential reference engine remains deliberately independent and uses full source clones/parses. At that milestone W03 was partially implemented: line aggregates, persistent identity/interval indexes, suffix position updates, deterministic object encoding/hashes, and allocation/retained-byte instrumentation remained. No durable authority is introduced by this increment.
+
+## Indexed coordinates and source measurements — 12 November 2026
+
+Each inserted source allocation now receives a shared newline-end index built in one scan. Pieces binary-search that index instead of rescanning source when split. Tree nodes maintain logical separator counts and trailing byte columns; CR, LF and CRLF each count as one separator, including CRLF formed across pieces. `line_count`, `line_column` and `byte_offset` resolve coordinates without flattening; invalid lines, byte columns, UTF-8 interiors, and CRLF interiors are rejected. Line numbering starts at one and columns count UTF-8 bytes from zero, matching the existing flat `LineColumn::at` oracle.
+
+`retained_stats` reports unique reachable nodes, tree height, indexed chunks, full backing source bytes, and newline index bytes across a set of retained snapshots. Shared allocations are counted once. These diagnostic counts exclude allocator/Arc headers and other engine/process state; traversal is O(unique reachable nodes), not a read-path operation. A small source slice can retain its whole original source and index, which is exposed by the diagnostics rather than hidden.
+
+The workspace now has 85 tests, including 21 source tests. Coordinate coverage includes exhaustive short separator sequences across three fragmentation shapes and randomized Unicode edit traces compared with the flat reference at every offset, in both directions. All three source property tests pass 4,096 cases. Retention tests cover union deduplication, independently indexed shared input, and small slices retaining large allocations.
+
+The [source benchmark](../docs/performance.md) measures construction, retained-base edits, selected reads and indexed coordinates with flat-string cost baselines. It emits CSV batch-mean timing distributions and machine/build/retention metadata. Release smoke runs verify the harness; they do not pass the production release gates. Concentrated fragmentation can substantially increase selected-read work and remains an explicit workload rather than being omitted.
+
+W03 remains incomplete: persistent identity/interval indexes, lazy suffix updates/insertion gravity, object encoding/hashes, allocation-event/copy/hash counters and integrated memory admission are next. The source tree and its indexes remain independent of the sequential reference engine.
 
 ## Next increment
 
-Complete reference-model conformance coverage, continue W03's line/position/identity structures and deterministic object encoding, then implement W04's versioned durable object/journal/proposal store. Connect them through W05's atomic acceptance path before exposing managed file writes. Projection, backup/recovery campaigns, daemon/MCP, load tests and real-agent evaluation remain required later work.
+Complete reference-model conformance coverage, continue W03's position/identity structures and deterministic object encoding, then implement W04's versioned durable object/journal/proposal store. Connect them through W05's atomic acceptance path before exposing managed file writes. Projection, backup/recovery campaigns, daemon/MCP, load tests and real-agent evaluation remain required later work.
 
 The specification is a target, not a checklist automatically satisfied by the presence of a Rust type or test name. Use the work plan's exit criteria when marking work packages complete.

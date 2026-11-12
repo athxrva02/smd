@@ -27,11 +27,13 @@ cargo test --workspace --locked
 | --- | --- |
 | Markdown adapter | Exact-source CommonMark parsing, block and outline views, reference definitions, and safe UTF-8/CRLF byte ranges |
 | Reference engine | Pinned snapshot contexts, observed read dependencies, nine mutation operations, atomic in-memory acceptance, and retry outcomes |
-| Source buffer | Persistent balanced piece tree, shared snapshots, bounded reads, and streaming export |
+| Source buffer | Persistent balanced piece tree, indexed byte/line coordinates, shared snapshots, streaming export, and retained-memory diagnostics |
 | SQLite probe | Checks the bundled SQLite version, WAL and durability settings, and basic commit/rollback/reopen behavior |
 | CLI | Read-only inspection and source reads, transaction demonstration, and temporary database diagnostics |
 
-The local milestone has 76 tests, including checks over 652 pinned CommonMark examples. CI is configured for Linux and macOS. The persistent SMD store, daemon/MCP service, file projection, position indexes, and production load/recovery campaigns remain unfinished. No scalability or latency target is claimed as achieved.
+The local milestone has 85 tests, including checks over 652 pinned CommonMark examples. CI is configured for Linux and macOS. The persistent SMD store, daemon/MCP service, file projection, position indexes, and production load/recovery campaigns remain unfinished. No scalability or latency target is claimed as achieved.
+
+A reproducible [source microbenchmark](docs/performance.md) compares source edits, selected reads, and coordinate lookups with flat-string baselines. These measurements cover the source primitive; end-to-end performance gates remain outstanding.
 
 ## Why context-dependent edits?
 

@@ -86,7 +86,7 @@ def check_contracts() -> None:
 
 
 def check_markdown() -> None:
-    paths = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "spec").rglob("*.md")), *sorted((ROOT / "planning").rglob("*.md")), *sorted((ROOT / "tests/fixtures").rglob("*.md"))]
+    paths = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "spec").rglob("*.md")), *sorted((ROOT / "planning").rglob("*.md")), *sorted((ROOT / "docs").rglob("*.md")), *sorted((ROOT / "tests/fixtures").rglob("*.md"))]
     for path in paths:
         text = path.read_text(encoding="utf-8")
         assert sum(line.startswith("```") for line in text.splitlines()) % 2 == 0, f"unclosed fence in {path}"
