@@ -9,5 +9,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+smd-types.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true

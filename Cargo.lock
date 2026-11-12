@@ -548,6 +548,7 @@ name = "smd-text"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "smd-types",
 ]
 
 [[package]]

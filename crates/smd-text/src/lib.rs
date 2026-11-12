@@ -1,18 +1,26 @@
 //! Persistent, exact-source AVL piece tree.
 //!
 //! Snapshots share immutable nodes and source allocations. Splits and joins copy
-//! only tree paths; a batch of K splices costs O(K log(P + K)) tree work for P
-//! pieces, plus inserted bytes. Dropping the last reference to a snapshot also
+//! only tree paths; K splices cost O(K (log(P + K) + log(L + 1))) tree/index
+//! work for P pieces and at most L separators in a source allocation, plus
+//! inserted bytes. Dropping the last reference to a snapshot also
 //! costs time proportional to the nodes it reclaims. Range reads visit only
 //! intersecting subtrees.
 //! This source primitive does not yet implement the position/identity indexes,
-//! line aggregates, hashes, or durable object encoding planned for W03.
+//! hashes or durable object encoding planned for W03. Newline indexes are built
+//! once per source allocation; splitting a piece uses binary searches instead
+//! of rescanning retained source bytes.
 
-use std::{borrow::Cow, fmt, io, ops::Range, sync::Arc};
+use smd_types::LineColumn;
+use std::{borrow::Cow, collections::HashSet, fmt, io, ops::Range, sync::Arc};
+
+mod lines;
+use lines::{Chunk, Lines};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextError {
     InvalidRange,
+    InvalidPosition,
     OverlappingSplices,
     LengthOverflow,
 }
@@ -21,6 +29,7 @@ impl fmt::Display for TextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidRange => "range is invalid or splits UTF-8/CRLF",
+            Self::InvalidPosition => "line/column is outside source or splits UTF-8/CRLF",
             Self::OverlappingSplices => "splices overlap or share an insertion position",
             Self::LengthOverflow => "source length overflows the supported address space",
         })
@@ -37,7 +46,7 @@ pub struct Splice {
 
 #[derive(Debug, Clone)]
 struct Piece {
-    source: Arc<str>,
+    source: Arc<Chunk>,
     range: Range<usize>,
 }
 
@@ -46,7 +55,7 @@ impl Piece {
         self.range.end - self.range.start
     }
     fn text(&self) -> &str {
-        &self.source[self.range.clone()]
+        &self.source.text[self.range.clone()]
     }
 }
 
@@ -57,6 +66,7 @@ struct Node {
     bytes: usize,
     pieces: usize,
     height: usize,
+    lines: Lines,
     kind: Kind,
 }
 
@@ -71,6 +81,7 @@ impl Node {
         debug_assert!(piece.len() > 0);
         Arc::new(Self {
             bytes: piece.len(),
+            lines: piece.source.lines(piece.range.clone()),
             pieces: 1,
             height: 1,
             kind: Kind::Leaf(piece),
@@ -81,6 +92,7 @@ impl Node {
     fn branch(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
         Arc::new(Self {
             bytes: left.bytes + right.bytes,
+            lines: left.lines.concat(left.bytes, right.lines, right.bytes),
             pieces: left.pieces + right.pieces,
             height: 1 + left.height.max(right.height),
             kind: Kind::Branch { left, right },
@@ -182,6 +194,54 @@ fn split(root: Link, offset: usize) -> (Link, Link) {
     }
 }
 
+/// Measure a prefix, allowing an internal prefix between CR and LF. Public
+/// coordinate calls validate that boundary before using its result.
+fn prefix_lines(node: &Node, offset: usize) -> Lines {
+    if offset == 0 {
+        return Lines::default();
+    }
+    if offset == node.bytes {
+        return node.lines;
+    }
+    match &node.kind {
+        Kind::Leaf(piece) => piece
+            .source
+            .lines(piece.range.start..piece.range.start + offset),
+        Kind::Branch { left, right } => {
+            if offset <= left.bytes {
+                prefix_lines(left, offset)
+            } else {
+                left.lines.concat(
+                    left.bytes,
+                    prefix_lines(right, offset - left.bytes),
+                    offset - left.bytes,
+                )
+            }
+        }
+    }
+}
+
+/// Select the end of the nth logical separator. When a CRLF crosses children,
+/// the last left separator ends one byte into the right child; right's first
+/// LF separator has already been counted and must be skipped for later ranks.
+fn separator_end(node: &Node, ordinal: usize) -> usize {
+    debug_assert!(ordinal > 0 && ordinal <= node.lines.breaks);
+    match &node.kind {
+        Kind::Leaf(piece) => piece.source.break_end(piece.range.clone(), ordinal),
+        Kind::Branch { left, right } => {
+            let cross_crlf = left.lines.ends_cr && right.lines.starts_lf;
+            if cross_crlf && ordinal == left.lines.breaks {
+                left.bytes + 1
+            } else if ordinal <= left.lines.breaks {
+                separator_end(left, ordinal)
+            } else {
+                left.bytes
+                    + separator_end(right, ordinal - left.lines.breaks + usize::from(cross_crlf))
+            }
+        }
+    }
+}
+
 fn visit<E>(
     node: &Node,
     range: Range<usize>,
@@ -208,6 +268,20 @@ fn visit<E>(
     }
 }
 
+/// Unique reachable allocations across one or more retained snapshots.
+/// Source bytes include whole backing allocations, even for small live slices.
+/// Counts exclude allocator/Arc headers, Vec traversal storage, and engine state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionStats {
+    pub nodes: usize,
+    pub leaf_nodes: usize,
+    pub max_height: usize,
+    pub indexed_chunks: usize,
+    pub source_allocations: usize,
+    pub source_bytes: usize,
+    pub line_index_bytes: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceBuffer {
     root: Link,
@@ -226,7 +300,7 @@ impl SourceBuffer {
         Self {
             root: (!source.is_empty()).then(|| {
                 Node::leaf(Piece {
-                    source,
+                    source: Chunk::new(source),
                     range: 0..len,
                 })
             }),
@@ -241,6 +315,88 @@ impl SourceBuffer {
     }
     pub fn piece_count(&self) -> usize {
         self.root.as_ref().map_or(0, |node| node.pieces)
+    }
+
+    /// Inspect retained memory without counting shared nodes/indexes/source twice.
+    /// O(unique reachable nodes); diagnostic use only, never on a read hot path.
+    pub fn retained_stats(snapshots: &[&Self]) -> RetentionStats {
+        let mut stats = RetentionStats::default();
+        let mut nodes = HashSet::new();
+        let mut chunks = HashSet::new();
+        let mut sources = HashSet::new();
+        let mut pending = Vec::new();
+        for source in snapshots {
+            if let Some(root) = &source.root {
+                stats.max_height = stats.max_height.max(root.height);
+                pending.push(root);
+            }
+        }
+        while let Some(node) = pending.pop() {
+            if !nodes.insert(Arc::as_ptr(node)) {
+                continue;
+            }
+            stats.nodes += 1;
+            match &node.kind {
+                Kind::Leaf(piece) => {
+                    stats.leaf_nodes += 1;
+                    if chunks.insert(Arc::as_ptr(&piece.source)) {
+                        stats.indexed_chunks += 1;
+                        stats.line_index_bytes += piece.source.index_bytes();
+                    }
+                    if sources.insert(Arc::as_ptr(&piece.source.text) as *const u8) {
+                        stats.source_allocations += 1;
+                        stats.source_bytes += piece.source.text.len();
+                    }
+                }
+                Kind::Branch { left, right } => {
+                    pending.push(left);
+                    pending.push(right);
+                }
+            }
+        }
+        stats
+    }
+
+    /// Number of logical lines (CR, LF and CRLF separators); empty source has one.
+    pub fn line_count(&self) -> usize {
+        self.root.as_ref().map_or(1, |node| node.lines.breaks + 1)
+    }
+
+    /// Convert a source byte boundary to a 1-based line and 0-based byte column.
+    /// Traverses one tree path and binary-searches a shared leaf newline index.
+    pub fn line_column(&self, offset: usize) -> Result<LineColumn, TextError> {
+        if !self.boundary(offset) {
+            return Err(TextError::InvalidRange);
+        }
+        let lines = self
+            .root
+            .as_ref()
+            .map_or(Lines::default(), |node| prefix_lines(node, offset));
+        Ok(LineColumn {
+            line: lines.breaks + 1,
+            column: lines.trailing,
+        })
+    }
+
+    /// Resolve a human display coordinate without flattening or scanning source.
+    /// Separator bytes cannot be addressed as columns beyond their line's end.
+    pub fn byte_offset(&self, position: LineColumn) -> Result<usize, TextError> {
+        if position.line == 0 || position.line > self.line_count() {
+            return Err(TextError::InvalidPosition);
+        }
+        let start = if position.line == 1 {
+            0
+        } else {
+            separator_end(self.root.as_ref().unwrap(), position.line - 1)
+        };
+        let offset = start
+            .checked_add(position.column)
+            .filter(|offset| *offset <= self.len())
+            .ok_or(TextError::InvalidPosition)?;
+        if self.line_column(offset).ok() != Some(position) {
+            return Err(TextError::InvalidPosition);
+        }
+        Ok(offset)
     }
 
     /// Locate a non-EOF byte in O(log pieces), returning its leaf-local offset.
@@ -366,7 +522,7 @@ impl SourceBuffer {
                 output = join(
                     output,
                     Some(Node::leaf(Piece {
-                        source: Arc::from(edit.insert.as_str()),
+                        source: Chunk::new(Arc::from(edit.insert.as_str())),
                         range: 0..edit.insert.len(),
                     })),
                 );
