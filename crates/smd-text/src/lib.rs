@@ -1,10 +1,14 @@
-//! Immutable exact-source piece buffer for the reference implementation.
+//! Persistent, exact-source AVL piece tree.
 //!
-//! Edits share unaffected source allocations. The piece descriptor array is rebuilt
-//! per edit (O(pieces)); this is deliberately not the planned balanced piece tree.
-//! Reads use a prefix index and copy only when the selected range crosses pieces.
+//! Snapshots share immutable nodes and source allocations. Splits and joins copy
+//! only tree paths; a batch of K splices costs O(K log(P + K)) tree work for P
+//! pieces, plus inserted bytes. Dropping the last reference to a snapshot also
+//! costs time proportional to the nodes it reclaims. Range reads visit only
+//! intersecting subtrees.
+//! This source primitive does not yet implement the position/identity indexes,
+//! line aggregates, hashes, or durable object encoding planned for W03.
 
-use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
+use std::{borrow::Cow, fmt, io, ops::Range, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextError {
@@ -46,11 +50,167 @@ impl Piece {
     }
 }
 
+type Link = Option<Arc<Node>>;
+
+#[derive(Debug)]
+struct Node {
+    bytes: usize,
+    pieces: usize,
+    height: usize,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Leaf(Piece),
+    Branch { left: Arc<Node>, right: Arc<Node> },
+}
+
+impl Node {
+    fn leaf(piece: Piece) -> Arc<Self> {
+        debug_assert!(piece.len() > 0);
+        Arc::new(Self {
+            bytes: piece.len(),
+            pieces: 1,
+            height: 1,
+            kind: Kind::Leaf(piece),
+        })
+    }
+
+    // All callers operate on disjoint slices of a length-checked result.
+    fn branch(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: left.bytes + right.bytes,
+            pieces: left.pieces + right.pieces,
+            height: 1 + left.height.max(right.height),
+            kind: Kind::Branch { left, right },
+        })
+    }
+
+    fn children(&self) -> (&Arc<Self>, &Arc<Self>) {
+        match &self.kind {
+            Kind::Branch { left, right } => (left, right),
+            Kind::Leaf(_) => unreachable!("a tall AVL node must be a branch"),
+        }
+    }
+
+    /// Restore balance after a join changes one child height by at most one.
+    fn balance(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
+        if left.height > right.height + 1 {
+            let (ll, lr) = left.children();
+            if ll.height >= lr.height {
+                Self::branch(ll.clone(), Self::branch(lr.clone(), right))
+            } else {
+                let (lrl, lrr) = lr.children();
+                Self::branch(
+                    Self::branch(ll.clone(), lrl.clone()),
+                    Self::branch(lrr.clone(), right),
+                )
+            }
+        } else if right.height > left.height + 1 {
+            let (rl, rr) = right.children();
+            if rr.height >= rl.height {
+                Self::branch(Self::branch(left, rl.clone()), rr.clone())
+            } else {
+                let (rll, rlr) = rl.children();
+                Self::branch(
+                    Self::branch(left, rll.clone()),
+                    Self::branch(rlr.clone(), rr.clone()),
+                )
+            }
+        } else {
+            Self::branch(left, right)
+        }
+    }
+}
+
+/// Concatenate trees of arbitrary heights while retaining untouched subtrees.
+fn join(left: Link, right: Link) -> Link {
+    match (left, right) {
+        (None, other) | (other, None) => other,
+        (Some(left), Some(right)) => {
+            if left.height > right.height + 1 {
+                let (ll, lr) = left.children();
+                let tail = join(Some(lr.clone()), Some(right)).unwrap();
+                Some(Node::balance(ll.clone(), tail))
+            } else if right.height > left.height + 1 {
+                let (rl, rr) = right.children();
+                let head = join(Some(left), Some(rl.clone())).unwrap();
+                Some(Node::balance(head, rr.clone()))
+            } else {
+                Some(Node::branch(left, right))
+            }
+        }
+    }
+}
+
+/// Split at a previously validated UTF-8 byte boundary, sharing source slices.
+fn split(root: Link, offset: usize) -> (Link, Link) {
+    let Some(node) = root else {
+        debug_assert_eq!(offset, 0);
+        return (None, None);
+    };
+    if offset == 0 {
+        return (None, Some(node));
+    }
+    if offset == node.bytes {
+        return (Some(node), None);
+    }
+    match &node.kind {
+        Kind::Leaf(piece) => {
+            let middle = piece.range.start + offset;
+            (
+                Some(Node::leaf(Piece {
+                    source: piece.source.clone(),
+                    range: piece.range.start..middle,
+                })),
+                Some(Node::leaf(Piece {
+                    source: piece.source.clone(),
+                    range: middle..piece.range.end,
+                })),
+            )
+        }
+        Kind::Branch { left, right } => {
+            if offset < left.bytes {
+                let (head, tail) = split(Some(left.clone()), offset);
+                (head, join(tail, Some(right.clone())))
+            } else {
+                let (head, tail) = split(Some(right.clone()), offset - left.bytes);
+                (join(Some(left.clone()), head), tail)
+            }
+        }
+    }
+}
+
+fn visit<E>(
+    node: &Node,
+    range: Range<usize>,
+    visitor: &mut impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    match &node.kind {
+        Kind::Leaf(piece) => visitor(&piece.text()[range]),
+        Kind::Branch { left, right } => {
+            if range.start < left.bytes {
+                visit(left, range.start..range.end.min(left.bytes), visitor)?;
+            }
+            if range.end > left.bytes {
+                visit(
+                    right,
+                    range.start.saturating_sub(left.bytes)..range.end - left.bytes,
+                    visitor,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceBuffer {
-    pieces: Arc<[Piece]>,
-    ends: Arc<[usize]>,
-    len: usize,
+    root: Link,
 }
 
 impl From<&str> for SourceBuffer {
@@ -63,59 +223,64 @@ impl SourceBuffer {
     pub fn new(source: impl Into<Arc<str>>) -> Self {
         let source = source.into();
         let len = source.len();
-        if len == 0 {
-            return Self {
-                pieces: Arc::from([]),
-                ends: Arc::from([]),
-                len: 0,
-            };
-        }
         Self {
-            pieces: Arc::from([Piece {
-                source,
-                range: 0..len,
-            }]),
-            ends: Arc::from([len]),
-            len,
+            root: (!source.is_empty()).then(|| {
+                Node::leaf(Piece {
+                    source,
+                    range: 0..len,
+                })
+            }),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.root.as_ref().map_or(0, |node| node.bytes)
     }
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.root.is_none()
     }
     pub fn piece_count(&self) -> usize {
-        self.pieces.len()
+        self.root.as_ref().map_or(0, |node| node.pieces)
     }
 
-    fn locate(&self, offset: usize) -> usize {
-        self.ends.partition_point(|end| *end <= offset)
+    /// Locate a non-EOF byte in O(log pieces), returning its leaf-local offset.
+    fn leaf_at(&self, mut offset: usize) -> (&Piece, usize) {
+        let mut node = self.root.as_deref().expect("nonempty source");
+        loop {
+            match &node.kind {
+                Kind::Leaf(piece) => return (piece, offset),
+                Kind::Branch { left, right } => {
+                    if offset < left.bytes {
+                        node = left;
+                    } else {
+                        offset -= left.bytes;
+                        node = right;
+                    }
+                }
+            }
+        }
     }
 
     fn byte(&self, offset: usize) -> Option<u8> {
-        if offset >= self.len {
+        if offset >= self.len() {
             return None;
         }
-        let i = self.locate(offset);
-        let base = if i == 0 { 0 } else { self.ends[i - 1] };
-        Some(self.pieces[i].text().as_bytes()[offset - base])
+        let (piece, local) = self.leaf_at(offset);
+        Some(piece.text().as_bytes()[local])
     }
 
     fn boundary(&self, offset: usize) -> bool {
-        if offset > self.len {
+        if offset > self.len() {
             return false;
         }
         if offset > 0 && self.byte(offset - 1) == Some(b'\r') && self.byte(offset) == Some(b'\n') {
             return false;
         }
-        if offset == self.len {
+        if offset == self.len() {
             return true;
         }
-        let i = self.locate(offset);
-        let base = if i == 0 { 0 } else { self.ends[i - 1] };
-        self.pieces[i].text().is_char_boundary(offset - base)
+        let (piece, local) = self.leaf_at(offset);
+        piece.text().is_char_boundary(local)
     }
 
     pub fn validate_range(&self, range: &Range<usize>) -> Result<(), TextError> {
@@ -125,79 +290,52 @@ impl SourceBuffer {
         Ok(())
     }
 
-    fn slices(&self, range: Range<usize>) -> impl Iterator<Item = &str> {
-        let first = self.locate(range.start);
-        let mut base = if first == 0 { 0 } else { self.ends[first - 1] };
-        self.pieces[first..]
-            .iter()
-            .take_while(move |piece| {
-                let inside = base < range.end;
-                base += piece.len();
-                inside
-            })
-            .scan(
-                if first == 0 { 0 } else { self.ends[first - 1] },
-                move |base, piece| {
-                    let start = range.start.saturating_sub(*base);
-                    let end = (range.end - *base).min(piece.len());
-                    *base += piece.len();
-                    Some(&piece.text()[start..end])
-                },
-            )
-    }
-
     pub fn read(&self, range: Range<usize>) -> Result<Cow<'_, str>, TextError> {
         self.validate_range(&range)?;
         if range.is_empty() {
             return Ok(Cow::Borrowed(""));
         }
-        let i = self.locate(range.start);
-        let base = if i == 0 { 0 } else { self.ends[i - 1] };
-        if range.end <= self.ends[i] {
-            return Ok(Cow::Borrowed(
-                &self.pieces[i].text()[range.start - base..range.end - base],
-            ));
+        let (piece, local) = self.leaf_at(range.start);
+        if range.len() <= piece.len() - local {
+            return Ok(Cow::Borrowed(&piece.text()[local..local + range.len()]));
         }
         let mut result = String::with_capacity(range.len());
-        for text in self.slices(range) {
+        visit(self.root.as_deref().unwrap(), range, &mut |text| {
             result.push_str(text);
-        }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
         Ok(Cow::Owned(result))
     }
 
-    /// Explicit full materialization; callers should prefer bounded `read`.
-    pub fn to_source(&self) -> String {
-        let mut output = String::with_capacity(self.len);
-        for piece in self.pieces.iter() {
-            output.push_str(piece.text());
+    /// Stream exact source to a writer without allocating a flattened document.
+    /// A writer error may leave a prefix written; it does not change the snapshot.
+    pub fn write_to(&self, writer: &mut impl io::Write) -> io::Result<()> {
+        if let Some(root) = &self.root {
+            visit(root, 0..root.bytes, &mut |text| {
+                writer.write_all(text.as_bytes())
+            })?;
         }
-        output
+        Ok(())
     }
 
-    fn copy_pieces(&self, range: Range<usize>, output: &mut Vec<Piece>) {
-        if range.is_empty() {
-            return;
+    /// Explicit full materialization; callers should prefer bounded `read` or `write_to`.
+    pub fn to_source(&self) -> String {
+        let mut output = String::with_capacity(self.len());
+        if let Some(root) = &self.root {
+            visit(root, 0..root.bytes, &mut |text| {
+                output.push_str(text);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
         }
-        let first = self.locate(range.start);
-        let mut base = if first == 0 { 0 } else { self.ends[first - 1] };
-        for piece in &self.pieces[first..] {
-            if base >= range.end {
-                break;
-            }
-            let start = range.start.saturating_sub(base);
-            let end = (range.end - base).min(piece.len());
-            output.push(Piece {
-                source: piece.source.clone(),
-                range: piece.range.start + start..piece.range.start + end,
-            });
-            base += piece.len();
-        }
+        output
     }
 
     pub fn apply(&self, splices: &[Splice]) -> Result<Self, TextError> {
         let mut edits: Vec<_> = splices.iter().collect();
         edits.sort_by_key(|s| (s.range.start, s.range.end));
-        let mut expected_len = self.len;
+        let mut expected_len = self.len();
         let mut previous: Option<&Range<usize>> = None;
         for edit in &edits {
             self.validate_range(&edit.range)?;
@@ -214,54 +352,185 @@ impl SourceBuffer {
                 .ok_or(TextError::LengthOverflow)?;
             previous = Some(&edit.range);
         }
-        if edits.is_empty() {
-            return Ok(self.clone());
-        }
-        let mut pieces = Vec::with_capacity(self.pieces.len() + edits.len() * 2);
+        let mut remaining = self.root.clone();
+        let mut output = None;
         let mut cursor = 0;
         for edit in edits {
-            self.copy_pieces(cursor..edit.range.start, &mut pieces);
-            if !edit.insert.is_empty() {
-                pieces.push(Piece {
-                    source: Arc::from(edit.insert.as_str()),
-                    range: 0..edit.insert.len(),
-                });
-            }
-            cursor = edit.range.end;
-        }
-        self.copy_pieces(cursor..self.len, &mut pieces);
-        let mut compact: Vec<Piece> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            if let Some(last) = compact.last_mut()
-                && Arc::ptr_eq(&last.source, &piece.source)
-                && last.range.end == piece.range.start
-            {
-                last.range.end = piece.range.end;
+            if edit.range.is_empty() && edit.insert.is_empty() {
                 continue;
             }
-            compact.push(piece);
+            let (unchanged, tail) = split(remaining, edit.range.start - cursor);
+            let (_, tail) = split(tail, edit.range.len());
+            output = join(output, unchanged);
+            if !edit.insert.is_empty() {
+                output = join(
+                    output,
+                    Some(Node::leaf(Piece {
+                        source: Arc::from(edit.insert.as_str()),
+                        range: 0..edit.insert.len(),
+                    })),
+                );
+            }
+            remaining = tail;
+            cursor = edit.range.end;
         }
-        let mut ends = Vec::with_capacity(compact.len());
-        let mut len = 0usize;
-        for piece in &compact {
-            len = len
-                .checked_add(piece.len())
-                .ok_or(TextError::LengthOverflow)?;
-            ends.push(len);
-        }
-        debug_assert_eq!(len, expected_len);
-        Ok(Self {
-            pieces: compact.into(),
-            ends: ends.into(),
-            len,
-        })
+        let result = Self {
+            root: join(output, remaining),
+        };
+        debug_assert_eq!(result.len(), expected_len);
+        Ok(result)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn assert_tree(node: &Node) -> (usize, usize, usize) {
+        let actual = match &node.kind {
+            Kind::Leaf(piece) => {
+                assert!(!piece.text().is_empty());
+                (piece.len(), 1, 1)
+            }
+            Kind::Branch { left, right } => {
+                let (lb, lp, lh) = assert_tree(left);
+                let (rb, rp, rh) = assert_tree(right);
+                assert!(lh.abs_diff(rh) <= 1, "unbalanced children: {lh}, {rh}");
+                (lb + rb, lp + rp, 1 + lh.max(rh))
+            }
+        };
+        assert_eq!(actual, (node.bytes, node.pieces, node.height));
+        actual
+    }
+
+    fn addresses(node: &Arc<Node>, output: &mut std::collections::HashSet<usize>) {
+        output.insert(Arc::as_ptr(node) as usize);
+        if let Kind::Branch { left, right } = &node.kind {
+            addresses(left, output);
+            addresses(right, output);
+        }
+    }
+
+    #[test]
+    fn fragmented_edits_are_balanced_and_path_copy_only() {
+        let mut source = SourceBuffer::from("");
+        for _ in 0..8192 {
+            source = source
+                .apply(&[Splice {
+                    range: source.len()..source.len(),
+                    insert: "x".into(),
+                }])
+                .unwrap();
+        }
+        let root = source.root.as_ref().unwrap();
+        assert_tree(root);
+        assert_eq!(source.piece_count(), 8192);
+        assert!(root.height <= 15);
+        let mut old = std::collections::HashSet::new();
+        addresses(root, &mut old);
+        let changed = source
+            .apply(&[Splice {
+                range: 4096..4097,
+                insert: "α".into(),
+            }])
+            .unwrap();
+        assert_tree(changed.root.as_ref().unwrap());
+        let mut new = std::collections::HashSet::new();
+        addresses(changed.root.as_ref().unwrap(), &mut new);
+        assert!(new.difference(&old).count() <= 8 * root.height + 8);
+        assert!(new.intersection(&old).count() > old.len() / 2);
+        assert_eq!(source.to_source(), "x".repeat(8192));
+        assert_eq!(changed.read(4096..4098).unwrap(), "α");
+        let unchanged = changed.apply(&[]).unwrap();
+        assert!(Arc::ptr_eq(
+            changed.root.as_ref().unwrap(),
+            unchanged.root.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn every_fragmented_split_rejoins_with_valid_aggregates() {
+        let mut source = SourceBuffer::from("");
+        for _ in 0..257 {
+            source = source
+                .apply(&[Splice {
+                    range: source.len() / 2..source.len() / 2,
+                    insert: "x".into(),
+                }])
+                .unwrap();
+        }
+        for offset in 0..=source.len() {
+            let (left, right) = split(source.root.clone(), offset);
+            for node in [&left, &right].into_iter().flatten() {
+                assert_tree(node);
+            }
+            assert_eq!(left.as_ref().map_or(0, |n| n.bytes), offset);
+            assert_eq!(right.as_ref().map_or(0, |n| n.bytes), source.len() - offset);
+            let rejoined = SourceBuffer {
+                root: join(left, right),
+            };
+            assert_tree(rejoined.root.as_ref().unwrap());
+            assert_eq!(rejoined.to_source(), source.to_source());
+        }
+    }
+
+    #[test]
+    fn deleted_source_is_reclaimed_after_last_snapshot_drops() {
+        let allocation: Arc<str> = Arc::from("old source");
+        let weak = Arc::downgrade(&allocation);
+        let source = SourceBuffer::new(allocation);
+        let changed = source
+            .apply(&[Splice {
+                range: 0..source.len(),
+                insert: "new".into(),
+            }])
+            .unwrap();
+        assert!(weak.upgrade().is_some());
+        assert_eq!(source.to_source(), "old source");
+        drop(source);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(changed.to_source(), "new");
+    }
+
+    #[test]
+    fn streaming_handles_partial_writes_and_propagates_errors() {
+        struct Writer {
+            bytes: Vec<u8>,
+            limit: usize,
+        }
+        impl io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.bytes.len() == self.limit {
+                    return Err(io::Error::other("injected writer failure"));
+                }
+                let count = bytes.len().min(2).min(self.limit - self.bytes.len());
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let source = SourceBuffer::from("α text")
+            .apply(&[Splice {
+                range: 2..2,
+                insert: "β".into(),
+            }])
+            .unwrap();
+        let mut writer = Writer {
+            bytes: Vec::new(),
+            limit: usize::MAX,
+        };
+        source.write_to(&mut writer).unwrap();
+        assert_eq!(writer.bytes, "αβ text".as_bytes());
+        let mut writer = Writer {
+            bytes: Vec::new(),
+            limit: 3,
+        };
+        assert!(source.write_to(&mut writer).is_err());
+        assert_eq!(writer.bytes, &"αβ text".as_bytes()[..3]);
+        assert_eq!(source.to_source(), "αβ text");
+    }
 
     #[test]
     fn snapshots_share_unchanged_source_and_selected_reads() {
@@ -275,8 +544,8 @@ mod tests {
         assert_eq!(original.to_source(), "α original\r\nlast");
         assert_eq!(changed.to_source(), "α edited\r\nlast");
         assert!(Arc::ptr_eq(
-            &original.pieces[0].source,
-            &changed.pieces[0].source
+            &original.leaf_at(0).0.source,
+            &changed.leaf_at(0).0.source
         ));
         assert!(matches!(changed.read(0..2).unwrap(), Cow::Borrowed(_)));
         assert_eq!(changed.read(0..8).unwrap(), "α edite");
@@ -311,6 +580,7 @@ mod tests {
                 let old = buffer.clone(); let previous = flat.clone();
                 buffer = buffer.apply(&[Splice {range: range.clone(),insert:replacement.clone()}]).unwrap();
                 flat.replace_range(range, &replacement);
+                if let Some(root) = &buffer.root { assert_tree(root); }
                 prop_assert_eq!(buffer.to_source(), flat.clone());
                 prop_assert_eq!(old.to_source(), previous);
                 prop_assert_eq!(buffer.len(), flat.len());

@@ -27,11 +27,11 @@ cargo test --workspace --locked
 | --- | --- |
 | Markdown adapter | Exact-source CommonMark parsing, block and outline views, reference definitions, and safe UTF-8/CRLF byte ranges |
 | Reference engine | Pinned snapshot contexts, observed read dependencies, nine mutation operations, atomic in-memory acceptance, and retry outcomes |
-| Source buffer | Immutable pieces that share unchanged source allocations |
+| Source buffer | Persistent balanced piece tree, shared snapshots, bounded reads, and streaming export |
 | SQLite probe | Checks the bundled SQLite version, WAL and durability settings, and basic commit/rollback/reopen behavior |
 | CLI | Read-only inspection and source reads, transaction demonstration, and temporary database diagnostics |
 
-The local milestone has 67 tests, including checks over 652 pinned CommonMark examples. CI is configured for Linux and macOS. The persistent SMD store, daemon/MCP service, file projection, balanced source tree, and production load/recovery campaigns remain unfinished. No scalability or latency target is claimed as achieved.
+The local milestone has 76 tests, including checks over 652 pinned CommonMark examples. CI is configured for Linux and macOS. The persistent SMD store, daemon/MCP service, file projection, position indexes, and production load/recovery campaigns remain unfinished. No scalability or latency target is claimed as achieved.
 
 ## Why context-dependent edits?
 
@@ -44,7 +44,7 @@ The intended architecture combines immutable snapshots for reads with an authori
 ```text
 crates/
   smd-types/       IDs, revisions, paths, coordinates, and limits
-  smd-text/        Shared-source piece buffer
+  smd-text/        Persistent exact-source piece tree
   smd-markdown/    Exact-source parser and document views
   smd-store/       SQLite configuration probe
   smd-core/        Sequential transaction reference model
