@@ -1,8 +1,9 @@
 //! Persistent interval positions with explicit endpoint gravity.
 //!
 //! Span IDs are globally unique within an index. The separate persistent ID set
-//! stores membership only: it does not pretend to map an ID to an offset after
-//! a lazy suffix shift. Removal therefore requires the current `(start, id)` key.
+//! stores live membership alongside current node
+//! references and stable parent IDs, resolving lazy ancestry without suffix-wide
+//! rewrites. Parent records are snapshot-local and never mutate old snapshots.
 //! The caller validates edits against source bytes; this index handles abstract
 //! byte positions and does not itself validate UTF-8, CRLF, or document length.
 //!
@@ -87,6 +88,7 @@ fn branch(left: Link, span: TrackedSpan, right: Link) -> Arc<Node> {
         .end
         .max(left.as_ref().map_or(0, |n| n.max_end))
         .max(right.as_ref().map_or(0, |n| n.max_end));
+    crate::diagnostics::node_allocated();
     Arc::new(Node {
         height: 1 + height(&left).max(height(&right)),
         count: 1 + count(&left) + count(&right),
@@ -115,6 +117,7 @@ fn shift(root: Link, delta: i128) -> Result<Link, PositionError> {
     let mut span = node.span.clone();
     span.range =
         shifted_position(span.range.start, delta)?..shifted_position(span.range.end, delta)?;
+    crate::diagnostics::node_allocated();
     Ok(Some(Arc::new(Node {
         span,
         left: node.left.clone(),
@@ -346,14 +349,55 @@ fn from_sorted(spans: &[TrackedSpan]) -> Link {
     ))
 }
 
+#[derive(Debug, Clone)]
+struct Route {
+    node: Arc<Node>,
+    parent: Option<SpanId>,
+}
+
+/// Repair only changed tree nodes and roots that were reparented. An unchanged
+/// subtree root has the same Arc as its old routing record, so its descendants
+/// need no visits. Stable span IDs serve as node identities through rotations.
+fn repair_routes(
+    root: &Link,
+    parent: Option<SpanId>,
+    previous: &PersistentMap<SpanId, Route>,
+    routes: &mut PersistentMap<SpanId, Route>,
+    visited: &mut usize,
+) {
+    let Some(node) = root else {
+        return;
+    };
+    *visited += 1;
+    let old = previous.get(&node.span.id);
+    let unchanged = old.is_some_and(|old| Arc::ptr_eq(&old.node, node));
+    if !unchanged || old.unwrap().parent != parent {
+        *routes = routes.insert(
+            node.span.id,
+            Route {
+                node: node.clone(),
+                parent,
+            },
+        );
+    }
+    if unchanged {
+        return;
+    }
+    repair_routes(&node.left, Some(node.span.id), previous, routes, visited);
+    repair_routes(&node.right, Some(node.span.id), previous, routes, visited);
+}
+
 /// An immutable interval index. Ordinary insert/remove path-copy O(log N) nodes;
 /// a suffix shift is represented by one lazy subtree root. Edit work also covers
 /// affected/touching spans and their O(M log N) membership removals. Enumerating
-/// results necessarily costs O(output size). No O(1) lookup by ID is promised.
+/// results necessarily costs O(output size). Stable-ID lookup follows O(log N)
+/// ancestors with O(log N) routing-map lookups, for O(log² N) total lookup work.
+/// Routing maintenance costs O(C log N) for C new/reparented path nodes.
 #[derive(Debug, Clone)]
 pub struct SpanIndex {
     root: Link,
-    ids: PersistentMap<SpanId, ()>,
+    routes: PersistentMap<SpanId, Route>,
+    route_visits: usize,
 }
 
 impl Default for SpanIndex {
@@ -373,7 +417,8 @@ impl SpanIndex {
     pub fn new() -> Self {
         Self {
             root: None,
-            ids: PersistentMap::new(),
+            routes: PersistentMap::new(),
+            route_visits: 0,
         }
     }
     pub fn len(&self) -> usize {
@@ -387,14 +432,11 @@ impl SpanIndex {
         if span.range.start > span.range.end {
             return Err(PositionError::InvalidRange);
         }
-        if self.ids.get(&span.id).is_some() {
+        if self.routes.get(&span.id).is_some() {
             return Err(PositionError::DuplicateId);
         }
-        let ids = self.ids.insert(span.id, ());
-        Ok(Self {
-            root: Some(insert(self.root.clone(), span)),
-            ids,
-        })
+        let root = Some(insert(self.root.clone(), span));
+        Ok(self.with_routes(root, &[]))
     }
 
     /// Missing IDs or incorrect current starts return `MissingSpan` atomically.
@@ -403,10 +445,63 @@ impl SpanIndex {
         if !found {
             return Err(PositionError::MissingSpan);
         }
-        Ok(Self {
+        Ok(self.with_routes(root, &[id]))
+    }
+
+    fn with_routes(&self, root: Link, removed: &[SpanId]) -> Self {
+        let mut routes = self.routes.clone();
+        for id in removed {
+            routes = routes.remove(id);
+        }
+        let mut route_visits = 0;
+        repair_routes(&root, None, &self.routes, &mut routes, &mut route_visits);
+        debug_assert_eq!(count(&root), routes.len());
+        Self {
             root,
-            ids: self.ids.remove(&id),
-        })
+            routes,
+            route_visits,
+        }
+    }
+
+    /// Number of span nodes examined while repairing the most recent update's
+    /// routing map. This excludes map-node allocation and invalidation visits.
+    pub fn routing_visits(&self) -> usize {
+        self.route_visits
+    }
+
+    fn resolve(&self, id: SpanId) -> (Option<TrackedSpan>, usize) {
+        let Some(route) = self.routes.get(&id) else {
+            return (None, 0);
+        };
+        let mut current = route.parent;
+        let mut inherited = 0;
+        let mut steps = 1;
+        while let Some(parent) = current {
+            let route = self
+                .routes
+                .get(&parent)
+                .expect("current snapshot parent exists");
+            inherited += route.node.lazy;
+            current = route.parent;
+            steps += 1;
+            debug_assert!(steps <= height(&self.root));
+        }
+        let mut span = route.node.span.clone();
+        span.range = shifted_position(span.range.start, inherited).unwrap()
+            ..shifted_position(span.range.end, inherited).unwrap();
+        (Some(span), steps)
+    }
+
+    /// Resolve a live stable ID through this snapshot's lazy ancestry, in
+    /// O(log² N) work. Removed or invalidated IDs return None.
+    pub fn get(&self, id: SpanId) -> Option<TrackedSpan> {
+        self.resolve(id).0
+    }
+
+    /// Remove by stable ID without requiring its shifted current start.
+    pub fn remove_id(&self, id: SpanId) -> Result<Self, PositionError> {
+        let span = self.get(id).ok_or(PositionError::MissingSpan)?;
+        self.remove(span.range.start, id)
     }
 
     pub fn spans(&self) -> Vec<TrackedSpan> {
@@ -444,8 +539,10 @@ impl SpanIndex {
             .checked_add(inserted_len)
             .ok_or(PositionError::Overflow)?;
         if range.is_empty() && inserted_len == 0 {
+            let mut index = self.clone();
+            index.route_visits = 0;
             return Ok(SpanEdit {
-                index: self.clone(),
+                index,
                 invalidated: Vec::new(),
             });
         }
@@ -496,12 +593,9 @@ impl SpanIndex {
         let suffix = shift(suffix, delta)?;
         let root = concat(concat(left, from_sorted(&retained)), suffix);
         invalidated.sort_by_key(key);
-        let mut ids = self.ids.clone();
-        for span in &invalidated {
-            ids = ids.remove(&span.id);
-        }
-        let index = Self { root, ids };
-        debug_assert_eq!(index.len(), index.ids.len());
+        let removed: Vec<_> = invalidated.iter().map(|span| span.id).collect();
+        let index = self.with_routes(root, &removed);
+        debug_assert_eq!(index.len(), index.routes.len());
         Ok(SpanEdit { index, invalidated })
     }
 }
@@ -584,12 +678,41 @@ mod tests {
                 let original = previous.spans();
                 index = index.apply_edit(start..start + removed, inserted).unwrap().index;
                 let (_, actual_count, actual) = validate(&index.root, 0);
-                proptest::prop_assert_eq!(actual_count, index.ids.len());
+                proptest::prop_assert_eq!(actual_count, index.routes.len());
                 proptest::prop_assert_eq!(actual, index.spans());
                 proptest::prop_assert_eq!(previous.spans(), original);
-                for span in index.spans() { proptest::prop_assert!(index.ids.get(&span.id).is_some()); }
+                for span in index.spans() { proptest::prop_assert!(index.routes.get(&span.id).is_some()); }
             }
         }
+    }
+
+    #[test]
+    fn routing_lookup_steps_are_bounded_and_retired_nodes_reclaim() {
+        let mut original = SpanIndex::new();
+        for id in 0..4096 {
+            original = original
+                .insert(span(id, id as usize * 4 + 2, id as usize * 4 + 3))
+                .unwrap();
+        }
+        let old_root = Arc::downgrade(original.root.as_ref().unwrap());
+        let shifted = original.apply_edit(0..0, 8).unwrap().index;
+        assert!(shifted.routing_visits() < 12 * height(&original.root));
+        for id in 0..4096 {
+            let (found, steps) = shifted.resolve(SpanId(id));
+            assert!(steps <= height(&shifted.root));
+            assert_eq!(found.unwrap().range.start, id as usize * 4 + 10);
+        }
+        // No routing value in the new index retains an obsolete root whose
+        // span/lazy value was changed. Arc ancestry would make this fail.
+        drop(original);
+        assert!(old_root.upgrade().is_none());
+        let first = shifted.get(SpanId(0)).unwrap();
+        let old_node = Arc::downgrade(&shifted.routes.get(&first.id).unwrap().node);
+        let removed = shifted.remove_id(first.id).unwrap();
+        assert!(old_node.upgrade().is_some());
+        drop(shifted);
+        assert!(old_node.upgrade().is_none());
+        assert!(removed.get(first.id).is_none());
     }
 
     #[test]
@@ -634,7 +757,7 @@ mod tests {
                 .apply_edit(at..at + iteration % 3, iteration % 5)
                 .unwrap();
             validate(&result.index.root, 0);
-            assert_eq!(result.index.ids.len(), result.index.len());
+            assert_eq!(result.index.routes.len(), result.index.len());
             index = result.index;
             if let Some(first) = index.spans().first() {
                 index = index.remove(first.range.start, first.id).unwrap();
