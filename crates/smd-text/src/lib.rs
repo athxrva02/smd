@@ -6,8 +6,9 @@
 //! inserted bytes. Dropping the last reference to a snapshot also
 //! costs time proportional to the nodes it reclaims. Range reads visit only
 //! intersecting subtrees.
-//! This source primitive does not yet implement the position/identity indexes,
-//! hashes or durable object encoding planned for W03. Newline indexes are built
+//! Standalone persistent metadata and interval indexes accompany the source
+//! tree; production identity resolution, hashes and durable object encoding
+//! remain outstanding W03 work. Newline indexes are built
 //! once per source allocation; splitting a piece uses binary searches instead
 //! of rescanning retained source bytes.
 
@@ -15,6 +16,8 @@ use smd_types::LineColumn;
 use std::{borrow::Cow, collections::HashSet, fmt, io, ops::Range, sync::Arc};
 
 mod lines;
+pub mod map;
+pub mod positions;
 use lines::{Chunk, Lines};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
