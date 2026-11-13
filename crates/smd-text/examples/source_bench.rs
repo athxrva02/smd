@@ -1,7 +1,11 @@
 //! Primitive source microbenchmark; see docs/performance.md for interpretation.
-use smd_text::{SourceBuffer, Splice};
+use smd_text::{
+    SourceBuffer, Splice,
+    map::PersistentMap,
+    positions::{Gravity, SpanId, SpanIndex, TrackedSpan},
+};
 use smd_types::LineColumn;
-use std::{hint::black_box, process::Command, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, hint::black_box, process::Command, sync::Arc, time::Instant};
 
 struct Config {
     iterations: usize,
@@ -100,6 +104,104 @@ fn measure(
         percentile(95),
         percentile(99),
     );
+}
+
+fn index_cases(config: &Config) {
+    // Synthetic ASCII-space positions, independent of the Markdown source
+    // workload. The same --pieces knob controls the number of metadata entries.
+    let mut index = SpanIndex::new();
+    let mut flat_spans = Vec::new();
+    let mut map = PersistentMap::new();
+    let mut flat_map = BTreeMap::new();
+    for key in 0..config.pieces {
+        let span = TrackedSpan {
+            id: SpanId(key as u64),
+            range: key * 4 + 2..key * 4 + 3,
+            start_gravity: Gravity::Right,
+            end_gravity: Gravity::Left,
+        };
+        index = index.insert(span.clone()).unwrap();
+        flat_spans.push(span);
+        map = map.insert(key, key);
+        flat_map.insert(key, key);
+    }
+    let size = config.pieces * 4 + 4;
+    let middle = (config.pieces / 2) * 4;
+    let query = middle + 2..middle + 3;
+    for at in [0, middle] {
+        let changed = index.apply_edit(at..at, 1).unwrap();
+        assert!(changed.invalidated.is_empty());
+        let mut expected = flat_spans.clone();
+        for span in &mut expected {
+            if span.range.start > at {
+                span.range.start += 1;
+                span.range.end += 1;
+            }
+        }
+        assert_eq!(changed.index.spans(), expected);
+    }
+    let expected: Vec<_> = flat_spans
+        .iter()
+        .filter(|span| span.range.start < query.end && span.range.end > query.start)
+        .cloned()
+        .collect();
+    assert_eq!(index.overlaps(query.clone()).unwrap(), expected);
+    let key = config.pieces / 2;
+    assert_eq!(map.get(&key), flat_map.get(&key));
+    let changed_map = map.insert(key, usize::MAX);
+    let mut changed_flat = flat_map.clone();
+    changed_flat.insert(key, usize::MAX);
+    assert!(changed_map.iter().eq(changed_flat.iter()));
+    for (at, index_name, flat_name) in [
+        (0, "index_snapshot_shift_all", "flat_snapshot_shift_all"),
+        (
+            middle,
+            "index_snapshot_shift_suffix",
+            "flat_snapshot_shift_suffix",
+        ),
+    ] {
+        measure(index_name, config, size, config.pieces, || {
+            black_box(index.apply_edit(black_box(at..at), black_box(1)).unwrap());
+        });
+        measure(flat_name, config, size, config.pieces, || {
+            let mut changed = black_box(&flat_spans).clone();
+            let at = black_box(at);
+            for span in &mut changed {
+                if span.range.start > at {
+                    span.range.start += 1;
+                    span.range.end += 1;
+                }
+            }
+            black_box(changed);
+        });
+    }
+    measure("index_overlap", config, size, config.pieces, || {
+        black_box(index.overlaps(black_box(query.clone())).unwrap());
+    });
+    measure("flat_overlap_scan", config, size, config.pieces, || {
+        let query = black_box(&query);
+        black_box(
+            black_box(&flat_spans)
+                .iter()
+                .filter(|span| span.range.start < query.end && span.range.end > query.start)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    });
+    measure("map_snapshot_replace", config, 0, config.pieces, || {
+        black_box(map.insert(black_box(key), black_box(usize::MAX)));
+    });
+    measure("btree_snapshot_replace", config, 0, config.pieces, || {
+        let mut changed = black_box(&flat_map).clone();
+        changed.insert(black_box(key), black_box(usize::MAX));
+        black_box(changed);
+    });
+    measure("map_get", config, 0, config.pieces, || {
+        black_box(map.get(black_box(&key)));
+    });
+    measure("btree_get", config, 0, config.pieces, || {
+        black_box(flat_map.get(black_box(&key)));
+    });
 }
 
 fn main() {
@@ -202,7 +304,7 @@ fn main() {
     );
 
     println!(
-        "case,document_bytes,pieces,iterations,warmup,batch,p50_mean_ns,p95_mean_ns,p99_mean_ns,ops_per_second"
+        "case,document_bytes,items,iterations,warmup,batch,p50_mean_ns,p95_mean_ns,p99_mean_ns,ops_per_second"
     );
     measure(
         "tree_construct_shared_input",
@@ -276,4 +378,5 @@ fn main() {
     measure("flat_line_column_scan", &config, bytes, 1, || {
         black_box(LineColumn::at(black_box(&fragmented_flat), black_box(position)).unwrap());
     });
+    index_cases(&config);
 }
