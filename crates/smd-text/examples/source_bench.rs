@@ -196,6 +196,20 @@ fn index_cases(config: &Config) {
         changed.insert(black_box(key), black_box(usize::MAX));
         black_box(changed);
     });
+    let id = SpanId(key as u64);
+    assert_eq!(index.get(id), Some(flat_spans[key].clone()));
+    measure("index_get_by_id", config, size, config.pieces, || {
+        black_box(index.get(black_box(id)));
+    });
+    measure("flat_get_by_id", config, size, config.pieces, || {
+        let id = black_box(id);
+        black_box(
+            black_box(&flat_spans)
+                .iter()
+                .find(|span| span.id == id)
+                .cloned(),
+        );
+    });
     measure("map_get", config, 0, config.pieces, || {
         black_box(map.get(black_box(&key)));
     });
@@ -289,6 +303,9 @@ fn main() {
         LineColumn::at(&fragmented_flat, position).unwrap()
     );
     let pieces = fragmented.piece_count();
+    let (_, source_work) =
+        smd_text::diagnostics::measure(|| contiguous.apply(std::slice::from_ref(&edit)).unwrap());
+    eprintln!("localized_source_edit_work={source_work:?}");
     let bytes = fragmented.len();
     eprintln!(
         "retained_contiguous={:?}",
@@ -310,7 +327,7 @@ fn main() {
         "tree_construct_shared_input",
         &config,
         flat.len(),
-        1,
+        contiguous.piece_count(),
         || {
             black_box(SourceBuffer::new(black_box(allocation.clone())));
         },
@@ -322,7 +339,7 @@ fn main() {
         "tree_snapshot_splice_contiguous",
         &config,
         flat.len(),
-        1,
+        contiguous.piece_count(),
         || {
             black_box(
                 contiguous

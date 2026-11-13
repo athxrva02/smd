@@ -10,7 +10,7 @@ The map supports engine metadata keyed by stable identities, but adding a map al
 
 ## Span index
 
-`positions::SpanIndex` is a persistent AVL interval tree ordered by `(start, SpanId)`, with maximum-end augmentation and lazy signed offset adjustments. A separate persistent membership map enforces unique live span IDs without rewriting membership when offsets move. `SpanId` is a primitive-local `u64` handle, not a wire `BlockId` or a claim that engine identities fit in 64 bits.
+`positions::SpanIndex` is a persistent AVL interval tree ordered by `(start, SpanId)`, with maximum-end augmentation and lazy signed offset adjustments. A persistent routing map enforces unique live span IDs without rewriting every suffix position. `SpanId` is a primitive-local `u64` handle, not a wire `BlockId` or a claim that engine identities fit in 64 bits.
 
 Public operations are:
 
@@ -20,7 +20,7 @@ Public operations are:
 - `overlaps(range)`: return matching spans in the same order.
 - `apply_edit(range, inserted_len)`: return a new index and pre-edit invalidated spans, retaining the original index.
 
-No direct ID-to-current-offset lookup is provided. The membership map contains IDs only; pretending that it held current absolute offsets would reintroduce per-span suffix rewrites. Efficient stable-ID position resolution and production identity integration remain outstanding W03 work.
+Stable-ID position resolution is now supplied by a persistent [snapshot-local routing map](identity-positions.md). `get(id)` follows lazy ancestry in O(log² N) work; `remove_id(id)` resolves the current start automatically. Routing also enforces live-ID membership, replacing the earlier membership-only set. Unchanged suffix descendants retain their routing records.
 
 An ordinary insert/remove copies tree paths. Unaffected suffix movement uses lazy subtree-root shifts; descendants are updated only as later operations visit them. Work also includes affected and boundary-touching spans, sorting retained boundary entries, and O(M log N) membership removals for M invalidated spans. Queries prune using minimum starts and maximum ends; nested or boundary-equal candidates can still cause linear visits. No blanket O(log N + output) query guarantee is claimed.
 
@@ -49,4 +49,4 @@ For nonempty overlap queries, positive-length spans match half-open intersection
 
 Randomized tests compare map operations with `BTreeMap`, and span edits/queries with independent absolute-offset vector oracles. Structural tests check AVL balance, ordering, augmented metadata, node sharing and old snapshots. Separate tests cover non-cloneable values, reclamation, duplicate IDs, point spans, gravity, stale removal keys, no-ops and near-`usize::MAX` overflow.
 
-The [primitive benchmark](performance.md) includes retained-base suffix shifts, overlap queries, metadata replacement and lookup. These measurements do not establish full-engine latency, durability, memory admission, or concurrent-agent scalability. Durable encoding/hashes, fast ID-to-position resolution, complete accounting and engine integration remain future work.
+The [primitive benchmark](performance.md) includes retained-base suffix shifts, overlap queries, metadata replacement and lookup. These measurements do not establish full-engine latency, durability, memory admission, or concurrent-agent scalability. Verified source-object encoding and hashes are implemented in the [source codec](source-objects.md); complete engine accounting and integration remain future work.

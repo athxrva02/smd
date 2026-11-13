@@ -95,6 +95,8 @@ Exit: no-op round trips are byte-exact; all source bytes are accounted for; fixt
 
 ### W03 — Persistent source and position structures
 
+Completed 13 November 2026: [primitive acceptance evidence](W03-ACCEPTANCE.md). Production engine integration and durable transactions remain W04/W05.
+
 Prerequisite: W01; integrate W02 after primitives work. Outputs: immutable piece tree, persistent ID map, interval indexes, deterministic object encoding.
 
 - Implement byte/line aggregates, balanced splits/merges, chunk-slice reuse, and bounds-checked decoding.
