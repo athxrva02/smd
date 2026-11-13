@@ -7,16 +7,19 @@
 //! costs time proportional to the nodes it reclaims. Range reads visit only
 //! intersecting subtrees.
 //! Standalone persistent metadata and interval indexes accompany the source
-//! tree; production identity resolution, hashes and durable object encoding
-//! remain outstanding W03 work. Newline indexes are built
+//! tree. Cached representation hashes and bounded native object encoding live
+//! in `objects`; authority/parser integration is outside these primitives.
+//! Newline indexes are built
 //! once per source allocation; splitting a piece uses binary searches instead
 //! of rescanning retained source bytes.
 
 use smd_types::LineColumn;
 use std::{borrow::Cow, collections::HashSet, fmt, io, ops::Range, sync::Arc};
 
+pub mod diagnostics;
 mod lines;
 pub mod map;
+pub mod objects;
 pub mod positions;
 use lines::{Chunk, Lines};
 
@@ -26,6 +29,8 @@ pub enum TextError {
     InvalidPosition,
     OverlappingSplices,
     LengthOverflow,
+    MaterializationLimit,
+    AllocationFailed,
 }
 
 impl fmt::Display for TextError {
@@ -34,6 +39,8 @@ impl fmt::Display for TextError {
             Self::InvalidRange => "range is invalid or splits UTF-8/CRLF",
             Self::InvalidPosition => "line/column is outside source or splits UTF-8/CRLF",
             Self::OverlappingSplices => "splices overlap or share an insertion position",
+            Self::AllocationFailed => "unable to reserve materialization buffer",
+            Self::MaterializationLimit => "materialization exceeds caller byte reservation",
             Self::LengthOverflow => "source length overflows the supported address space",
         })
     }
@@ -70,6 +77,7 @@ struct Node {
     pieces: usize,
     height: usize,
     lines: Lines,
+    hash: [u8; 32],
     kind: Kind,
 }
 
@@ -82,22 +90,47 @@ enum Kind {
 impl Node {
     fn leaf(piece: Piece) -> Arc<Self> {
         debug_assert!(piece.len() > 0);
+        let bytes = piece.len();
+        let lines = piece.source.lines(piece.range.clone());
+        let hash = objects::hash_leaf(
+            piece.source.hash,
+            piece.range.start,
+            piece.range.end,
+            bytes,
+            lines.breaks,
+            lines.trailing,
+        );
+        diagnostics::node_allocated();
         Arc::new(Self {
-            bytes: piece.len(),
-            lines: piece.source.lines(piece.range.clone()),
+            bytes,
+            lines,
+            hash,
             pieces: 1,
             height: 1,
             kind: Kind::Leaf(piece),
         })
     }
-
-    // All callers operate on disjoint slices of a length-checked result.
     fn branch(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
+        let bytes = left.bytes + right.bytes;
+        let lines = left.lines.concat(left.bytes, right.lines, right.bytes);
+        let pieces = left.pieces + right.pieces;
+        let height = 1 + left.height.max(right.height);
+        let hash = objects::hash_branch(
+            left.hash,
+            right.hash,
+            bytes,
+            lines.breaks,
+            lines.trailing,
+            pieces,
+            height,
+        );
+        diagnostics::node_allocated();
         Arc::new(Self {
-            bytes: left.bytes + right.bytes,
-            lines: left.lines.concat(left.bytes, right.lines, right.bytes),
-            pieces: left.pieces + right.pieces,
-            height: 1 + left.height.max(right.height),
+            bytes,
+            lines,
+            hash,
+            pieces,
+            height,
             kind: Kind::Branch { left, right },
         })
     }
@@ -283,6 +316,53 @@ pub struct RetentionStats {
     pub source_allocations: usize,
     pub source_bytes: usize,
     pub line_index_bytes: usize,
+    pub node_payload_bytes: usize,
+    pub chunk_payload_bytes: usize,
+}
+
+/// Experimental native layout target, not a public format constant.
+pub const TEXT_CHUNK_BYTES: usize = 16 * 1024;
+fn from_text(text: &str) -> Link {
+    let mut leaves = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + TEXT_CHUNK_BYTES).min(text.len());
+        while !text.is_char_boundary(end)
+            || (end < text.len()
+                && text.as_bytes()[end - 1] == b'\r'
+                && text.as_bytes()[end] == b'\n')
+        {
+            end -= 1;
+        }
+        diagnostics::source_allocated(end - start);
+        leaves.push(Node::leaf(Piece {
+            source: Chunk::new(Arc::from(&text[start..end])),
+            range: 0..end - start,
+        }));
+        start = end;
+    }
+    fn balanced(nodes: &[Arc<Node>]) -> Link {
+        match nodes.len() {
+            0 => None,
+            1 => Some(nodes[0].clone()),
+            n => Some(Node::branch(
+                balanced(&nodes[..n / 2]).unwrap(),
+                balanced(&nodes[n / 2..]).unwrap(),
+            )),
+        }
+    }
+    balanced(&leaves)
+}
+
+impl RetentionStats {
+    /// Unique retained source/index/node/chunk payload bytes; allocator and Arc
+    /// headers are excluded. Counts saturate only if diagnostic sums overflow.
+    pub fn retained_payload_bytes(&self) -> usize {
+        self.source_bytes
+            .saturating_add(self.line_index_bytes)
+            .saturating_add(self.node_payload_bytes)
+            .saturating_add(self.chunk_payload_bytes)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -292,22 +372,34 @@ pub struct SourceBuffer {
 
 impl From<&str> for SourceBuffer {
     fn from(value: &str) -> Self {
-        Self::new(Arc::<str>::from(value))
+        Self {
+            root: from_text(value),
+        }
     }
 }
 
 impl SourceBuffer {
     pub fn new(source: impl Into<Arc<str>>) -> Self {
         let source = source.into();
-        let len = source.len();
-        Self {
-            root: (!source.is_empty()).then(|| {
-                Node::leaf(Piece {
-                    source: Chunk::new(source),
-                    range: 0..len,
-                })
-            }),
-        }
+        let root = if source.is_empty() {
+            None
+        } else if source.len() <= TEXT_CHUNK_BYTES {
+            let len = source.len();
+            Some(Node::leaf(Piece {
+                source: Chunk::new(source),
+                range: 0..len,
+            }))
+        } else {
+            from_text(&source)
+        };
+        Self { root }
+    }
+
+    /// Representation digest; tree shape is significant, unlike a raw-source digest.
+    pub fn root_hash(&self) -> [u8; 32] {
+        self.root
+            .as_ref()
+            .map_or_else(objects::hash_empty, |node| node.hash)
     }
 
     pub fn len(&self) -> usize {
@@ -339,11 +431,13 @@ impl SourceBuffer {
                 continue;
             }
             stats.nodes += 1;
+            stats.node_payload_bytes += std::mem::size_of::<Node>();
             match &node.kind {
                 Kind::Leaf(piece) => {
                     stats.leaf_nodes += 1;
                     if chunks.insert(Arc::as_ptr(&piece.source)) {
                         stats.indexed_chunks += 1;
+                        stats.chunk_payload_bytes += std::mem::size_of::<Chunk>();
                         stats.line_index_bytes += piece.source.index_bytes();
                     }
                     if sources.insert(Arc::as_ptr(&piece.source.text) as *const u8) {
@@ -458,6 +552,7 @@ impl SourceBuffer {
         if range.len() <= piece.len() - local {
             return Ok(Cow::Borrowed(&piece.text()[local..local + range.len()]));
         }
+        diagnostics::copied(range.len());
         let mut result = String::with_capacity(range.len());
         visit(self.root.as_deref().unwrap(), range, &mut |text| {
             result.push_str(text);
@@ -479,7 +574,29 @@ impl SourceBuffer {
     }
 
     /// Explicit full materialization; callers should prefer bounded `read` or `write_to`.
+    pub fn try_to_source(&self, max_bytes: usize) -> Result<String, TextError> {
+        if self.len() > max_bytes {
+            return Err(TextError::MaterializationLimit);
+        }
+        let mut output = String::new();
+        output
+            .try_reserve_exact(self.len())
+            .map_err(|_| TextError::AllocationFailed)?;
+        diagnostics::materialized(self.len());
+        diagnostics::copied(self.len());
+        if let Some(root) = &self.root {
+            visit(root, 0..root.bytes, &mut |text| {
+                output.push_str(text);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        }
+        Ok(output)
+    }
+
     pub fn to_source(&self) -> String {
+        diagnostics::materialized(self.len());
+        diagnostics::copied(self.len());
         let mut output = String::with_capacity(self.len());
         if let Some(root) = &self.root {
             visit(root, 0..root.bytes, &mut |text| {
@@ -522,13 +639,7 @@ impl SourceBuffer {
             let (_, tail) = split(tail, edit.range.len());
             output = join(output, unchanged);
             if !edit.insert.is_empty() {
-                output = join(
-                    output,
-                    Some(Node::leaf(Piece {
-                        source: Chunk::new(Arc::from(edit.insert.as_str())),
-                        range: 0..edit.insert.len(),
-                    })),
-                );
+                output = join(output, from_text(&edit.insert));
             }
             remaining = tail;
             cursor = edit.range.end;

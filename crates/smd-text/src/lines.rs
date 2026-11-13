@@ -8,6 +8,7 @@ use std::{ops::Range, sync::Arc};
 #[derive(Debug)]
 pub(super) struct Chunk {
     pub text: Arc<str>,
+    pub hash: [u8; 32],
     break_ends: Box<[usize]>,
 }
 
@@ -32,8 +33,11 @@ impl Chunk {
                 _ => cursor += 1,
             }
         }
+        let hash = super::objects::hash_chunk(&text);
+        super::diagnostics::chunk_allocated();
         Arc::new(Self {
             text,
+            hash,
             break_ends: ends.into_boxed_slice(),
         })
     }

@@ -26,6 +26,7 @@ fn len<K, V>(node: &Link<K, V>) -> usize {
 
 impl<K, V> Node<K, V> {
     fn new(entry: Entry<K, V>, left: Link<K, V>, right: Link<K, V>) -> Arc<Self> {
+        crate::diagnostics::node_allocated();
         Arc::new(Self {
             height: 1 + height(&left).max(height(&right)),
             len: 1 + len(&left) + len(&right),
@@ -207,6 +208,7 @@ impl<K: Ord, V> PersistentMap<K, V> {
     }
     /// Insert or replace one entry; the old map and its values remain readable.
     pub fn insert(&self, key: K, value: V) -> Self {
+        crate::diagnostics::entry_allocated();
         Self {
             root: Some(insert(&self.root, Arc::new((key, value)))),
         }
