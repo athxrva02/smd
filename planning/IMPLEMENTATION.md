@@ -109,6 +109,8 @@ Exit: randomized Unicode traces match reference bytes/ranges/line conversions; n
 
 ### W04 — Durable SQLite store
 
+Completed 26 December 2026: [durable store acceptance evidence](W04-ACCEPTANCE.md). Connecting the store into the production mutation engine remains W05; hardware/VFS power-loss campaigns remain W11.
+
 Prerequisites: W00–W03 object/identity encoding. Outputs: migrations, durable roots, proposal/attempt persistence, commit-batch transaction, backup/check.
 
 - Implement logical tables/indexes from storage design with constraints and statement caching.

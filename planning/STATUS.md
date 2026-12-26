@@ -9,7 +9,7 @@ This file describes implemented behavior, separately from the proposed release c
 | `smd-types` | Strict UUID/revision/path/range types, limits and errors | Lexical paths are not a filesystem sandbox |
 | `smd-markdown` | Full CommonMark parse, exact source, block/outline/reference views, coverage partitions | Parser node numbers are local; GFM/incremental parsing are not enabled |
 | `smd-text` | Persistent AVL piece tree, byte/piece/line aggregates, indexed coordinate conversion, path-copy splits/joins, shared snapshots, bounded reads, validated simultaneous splices, streaming export, unique retained-memory diagnostics, persistent metadata map and lazy interval index | W03 primitives complete; engine integration and durable transactions remain outstanding |
-| `smd-store` | Bundled patched SQLite configuration probe, effective pragma checks, transaction/reopen smoke tests | Does not persist SMD documents, identities, proposals or accepted state |
+| `smd-store` | Durable SQLite store (`SqliteStore` + `DurableStore` trait), checksummed v1/v2 migrations, content-addressed W03 source objects persisted before roots, HMAC-SHA-256 proposal/commit tickets with clock-regression clamping, atomic commit-batch transactions, checkpoint persistence and splice/delta replay, SQLite online backup/epoch-aware restore, integrity diagnostics, deterministic failpoints, mark/sweep GC, plus standalone `SqliteProbe` | Not yet wired into `smd-core` (W05); restart/fault-injection tests are not hardware power-loss or VFS flush-ordering campaigns (W11) |
 | `smd-core` | Sequential in-memory reference model, snapshot contexts, observed dependencies, proposals, nine mutation shapes, conflict handling and retry outcomes | No disk durability, daemon/parallel commit path, signed/expiring tickets, or complete retention policy |
 | `smd-cli` | Source inspection/outline/range read, reference transaction demo, temporary SQLite diagnostic | File tools are read-only; no persistent workspace editing interface |
 
@@ -63,8 +63,14 @@ All W03 primitive outputs and exit checks are implemented: bounded UTF-8/CRLF-sa
 
 The workspace has 121 tests. New tests cover corrupted and malformed objects, incremental source emission/reload, Unicode graph round trips, bounded allocation, route lookup/repair, and reclamation under old snapshots. Expanded source property campaigns use 4,096 cases. The dependency audit passes after adding the pinned SHA-256 implementation. No unsafe owned code, durable transaction authority, production admission policy, or end-to-end performance claim is introduced by W03.
 
+## W04 complete — 26 December 2026
+
+All W04 durable SQLite store outputs and exit checks are implemented: all 15 logical `STORAGE.md` tables plus checksummed v1/v2 migrations, immutable source object persistence verified before referring roots, RFC 2104 HMAC-SHA-256 proposal/commit tickets with RFC 8785 bounded request digests and clock-regression clamping, atomic commit-batch transactions, checkpoint persistence and `SpanIndex`-backed splice/delta replay, SQLite online backup and epoch-aware restore, full integrity diagnostics, deterministic failpoints (including simulated `ENOSPC`), and mark/sweep object GC. The [acceptance record](W04-ACCEPTANCE.md) maps each requirement to implementation and tests.
+
+The workspace has 143 tests (24 in `smd-store`, including ticket/replay property tests and deterministic fault/corruption/backup/migration suites). No unsafe owned code or new external crates were introduced. Software fault-injection and restart tests are explicitly distinguished from OS/power-loss VFS campaigns (W11), and the store is not yet connected to `smd-core`'s commit pipeline.
+
 ## Next increment
 
-Finish outstanding W01 reference conformance where required for integration, then implement W04's versioned durable object/journal/proposal store using the W03 source object graph. Connect it through W05's atomic acceptance path before exposing managed file writes. Projection, backup/recovery campaigns, daemon/MCP, load tests and real-agent evaluation remain later work.
+Connect W02, W03, and W04 through W05's contexts and atomic mutation engine, resolving outstanding W01 reference conformance gaps where required for integration. Daemon lifecycle/admission (W06), file projection (W07), CLI/RPC/MCP adapters (W08), retrieval/optimization/hardening, and real-agent evaluation remain later work.
 
 The specification is a target, not a checklist automatically satisfied by the presence of a Rust type or test name. Use the work plan's exit criteria when marking work packages complete.
