@@ -10,7 +10,7 @@ This file describes implemented behavior, separately from the proposed release c
 | `smd-markdown` | Full CommonMark parse, exact source, block/outline/reference views, coverage partitions | Parser node numbers are local; GFM/incremental parsing are not enabled |
 | `smd-text` | Persistent AVL piece tree, byte/piece/line aggregates, indexed coordinate conversion, path-copy splits/joins, shared snapshots, bounded reads, validated simultaneous splices, streaming export, unique retained-memory diagnostics, persistent metadata map and lazy interval index | W03 primitives complete; engine integration and durable transactions remain outstanding |
 | `smd-store` | Durable SQLite store (`SqliteStore` + `DurableStore` trait), checksummed v1/v2 migrations, content-addressed W03 source objects persisted before roots, HMAC-SHA-256 proposal/commit tickets with clock-regression clamping, atomic commit-batch transactions, checkpoint persistence and splice/delta replay, SQLite online backup/epoch-aware restore, integrity diagnostics, deterministic failpoints, mark/sweep GC, plus standalone `SqliteProbe` | Not yet wired into `smd-core` (W05); restart/fault-injection tests are not hardware power-loss or VFS flush-ordering campaigns (W11) |
-| `smd-core` | Sequential in-memory reference model, snapshot contexts, observed dependencies, proposals, nine mutation shapes, conflict handling and retry outcomes | No disk durability, daemon/parallel commit path, signed/expiring tickets, or complete retention policy |
+| `smd-core` | Production library engine (`DurableEngine`, `SnapshotCatalog` via `ArcSwap`, lazy `LoadedDocument`, `ContextManager` leases/quotas/`CONTEXT_BUSY`/scopes/freeze, lock-free `PrepareMutation` for all 9 operations, bounded re-preparation, persist-before-publish via `SqliteStore`, post-acceptance `EventLog`) plus independent sequential `ReferenceEngine` oracle | Unbatched commit path, full-parse oracle, no daemon socket/admission queues (W06), file projection (W07), or CLI/MCP wiring (W08) yet |
 | `smd-cli` | Source inspection/outline/range read, reference transaction demo, temporary SQLite diagnostic | File tools are read-only; no persistent workspace editing interface |
 
 The reference model deliberately clones source/index state and fully reparses documents. It is the correctness baseline for later optimized implementations. Its process-local retry token is visibly prefixed `reference-only` and is not the protocol's authenticated durable ticket. Unsupported features fail explicitly.
@@ -69,8 +69,14 @@ All W04 durable SQLite store outputs and exit checks are implemented: all 15 log
 
 The workspace has 143 tests (24 in `smd-store`, including ticket/replay property tests and deterministic fault/corruption/backup/migration suites). No unsafe owned code or new external crates were introduced. Software fault-injection and restart tests are explicitly distinguished from OS/power-loss VFS campaigns (W11), and the store is not yet connected to `smd-core`'s commit pipeline.
 
+## W05 complete — 26 December 2026
+
+All W05 contexts and atomic mutation engine outputs and exit checks are implemented in `smd-core`: immutable `WorkspaceSnapshot` publication via `ArcSwap`, lazy `LoadedDocument` materialization from `SqliteStore` roots/checkpoints, `ContextManager` leases/quotas/`CONTEXT_BUSY`/deterministic `ScopeHandle` guards/freeze, lock-free `PrepareMutation` covering all nine mutation shapes and tombstones, final revalidation with bounded same-document re-preparation (`PREPARATION_RETRY` without ticket consumption), persist-before-publish crash boundaries with `recover()`, and post-acceptance `EventLog` invalidation cursors. The [acceptance record](W05-ACCEPTANCE.md) maps each requirement to implementation and tests.
+
+The workspace has 152 tests (39 in `smd-core`: 30 reference-model tests, 4 snapshot/context tests, and 5 durable-engine/crash/concurrency/differential tests). `ReferenceEngine` remains untouched as the independent behavioral oracle.
+
 ## Next increment
 
-Connect W02, W03, and W04 through W05's contexts and atomic mutation engine, resolving outstanding W01 reference conformance gaps where required for integration. Daemon lifecycle/admission (W06), file projection (W07), CLI/RPC/MCP adapters (W08), retrieval/optimization/hardening, and real-agent evaluation remain later work.
+Implement W06 (`smd-daemon`: owner lockfile, owner-only Unix socket framing, bounded worker/admission queues, snapshot cache eviction/reclamation, safe shutdown, health/metrics), followed by W07 (file projection and editor reconciliation) and W08 (CLI/RPC/MCP adapters wired to `DurableEngine`).
 
 The specification is a target, not a checklist automatically satisfied by the presence of a Rust type or test name. Use the work plan's exit criteria when marking work packages complete.

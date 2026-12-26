@@ -123,6 +123,8 @@ Exit: retained proposals and accepted commits survive restart; duplicate tickets
 
 ### W05 — Contexts and atomic mutation engine
 
+Completed 26 December 2026: [contexts and atomic engine acceptance evidence](W05-ACCEPTANCE.md). Daemon lifecycle/admission (W06), file projection (W07), and CLI/RPC/MCP wiring (W08) remain next.
+
 Prerequisites: W02–W04. Outputs: full library API with immutable roots and single commit sequencing.
 
 - Implement context leases, quota accounting, lazy document load, read-set generation and freeze, section/reference/catalog dependencies, and conservative query guards.
