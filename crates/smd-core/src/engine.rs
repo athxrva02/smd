@@ -547,6 +547,66 @@ impl DurableEngine {
         self.catalog.stats()
     }
 
+    pub fn limits(&self) -> &Limits {
+        &self.config.limits
+    }
+
+    pub fn db_path(&self) -> std::path::PathBuf {
+        self.store.lock().expect("store lock").path().to_path_buf()
+    }
+
+    pub fn workspace_header(&self) -> Result<smd_store::WorkspaceHeader> {
+        self.store
+            .lock()
+            .expect("store lock")
+            .header()
+            .map_err(map_store_error)
+    }
+
+    pub fn active_context_count(&self) -> usize {
+        self.contexts.active_count()
+    }
+
+    pub fn wal_checkpoint_passive(&self) -> Result<smd_store::WalCheckpointReport> {
+        let _writer = self.writer_lock.lock().expect("writer lock");
+        self.store
+            .lock()
+            .expect("store lock")
+            .wal_checkpoint_passive()
+            .map_err(map_store_error)
+    }
+
+    /// Estimate resident document payload + metadata bytes in the latest snapshot.
+    pub fn estimated_resident_bytes(&self) -> usize {
+        let snap = self.catalog.latest();
+        snap.documents
+            .iter()
+            .filter_map(|(_, entry)| entry.loaded_if_resident())
+            .fold(0usize, |sum, doc| sum.saturating_add(doc.estimated_bytes))
+    }
+
+    /// Evict unpinned resident `LoadedDocument`s from the current snapshot, returning
+    /// the evicted `Arc<LoadedDocument>`s so callers can drop them off the critical path
+    /// (e.g., via an asynchronous bounded reclaimer).
+    pub fn take_evictable_documents(&self, max_evictions: usize) -> Vec<Arc<LoadedDocument>> {
+        let snap = self.catalog.latest();
+        let mut evicted = Vec::new();
+        for (_, entry) in snap.documents.iter() {
+            if evicted.len() >= max_evictions {
+                break;
+            }
+            if let Some(doc) = entry.loaded_if_resident() {
+                // Only evict when no external request/snapshot holds an extra strong ref
+                // besides `entry` and our local `doc` handle (strong_count <= 2).
+                if Arc::strong_count(&doc) <= 2 {
+                    entry.evict_loaded();
+                    evicted.push(doc);
+                }
+            }
+        }
+        evicted
+    }
+
     pub fn load_document(
         &self,
         snapshot: &WorkspaceSnapshot,
