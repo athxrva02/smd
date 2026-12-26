@@ -594,6 +594,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "smd-daemon"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smd-core",
+ "smd-store",
+ "smd-types",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "smd-markdown"
 version = "0.1.0"
 dependencies = [
