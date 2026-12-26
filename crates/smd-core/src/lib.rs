@@ -4,9 +4,21 @@
 //! profile. Its proposals, history and retry outcomes disappear on process exit.
 //! Source/index cloning and full parsing are deliberate reference-model costs.
 
+pub mod context;
 mod operation;
+pub mod scope;
+pub mod snapshot;
 
+pub use context::{
+    BlockReadResult, ContextLease, ContextManager, ContextOpGuard, ContextOutlineItem,
+    OutlineReadResult, RangeReadResult, SectionReadResult,
+};
 pub use operation::{DependencyKind, Operation, Precondition, ProposalRequest, Splice};
+pub use scope::{DependencyKey, FrozenReadSet, ScopeDescriptor, ScopeHandle, ScopeSelector};
+pub use snapshot::{
+    BlockMeta, CatalogStats, DocumentEntry, LoadedDocument, SectionMeta, SnapshotCatalog,
+    TombstoneInfo, WorkspaceSnapshot,
+};
 
 use smd_markdown::{BlockKind, ParsedDocument};
 use smd_types::{
