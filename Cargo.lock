@@ -593,9 +593,15 @@ dependencies = [
 name = "smd-store"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rusqlite",
  "serde",
+ "serde_json",
+ "sha2",
+ "smd-text",
+ "smd-types",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
