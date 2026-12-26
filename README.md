@@ -28,10 +28,10 @@ cargo test --workspace --locked
 | Markdown adapter | Exact-source CommonMark parsing, block and outline views, reference definitions, and safe UTF-8/CRLF byte ranges |
 | Reference engine | Pinned snapshot contexts, observed read dependencies, nine mutation operations, atomic in-memory acceptance, and retry outcomes |
 | Source buffer | Persistent balanced piece tree, indexed byte/line coordinates, shared snapshots, streaming export, retained-memory diagnostics, persistent metadata/span indexes with stable-ID lookup, and verified source object encoding |
-| SQLite probe | Checks the bundled SQLite version, WAL and durability settings, and basic commit/rollback/reopen behavior |
+| Durable store | SQLite WAL/`FULL` backend, checksummed migrations, content-addressed source objects, HMAC proposal/commit tickets, atomic commit batches, checkpoint replay, online backup/restore, integrity checks, and GC |
 | CLI | Read-only inspection and source reads, transaction demonstration, and temporary database diagnostics |
 
-The local milestone has 121 tests, including checks over 652 pinned CommonMark examples. CI is configured for Linux and macOS. The persistent SMD store, daemon/MCP service, file projection, and production load/recovery campaigns remain unfinished. No scalability or latency target is claimed as achieved.
+The local milestone has 143 tests, including checks over 652 pinned CommonMark examples and W04 durability/fault/migration/backup tests. CI is configured for Linux and macOS. Wiring the durable store into the production mutation engine (W05), daemon/MCP service, file projection, and production load/power-loss campaigns remain unfinished. No scalability or latency target is claimed as achieved.
 
 A reproducible [source microbenchmark](docs/performance.md) compares source edits, selected reads, coordinate lookups, and metadata/index operations with flat-string, flat-vector, and `BTreeMap` baselines. These measurements cover the source primitive; end-to-end performance gates remain outstanding.
 
@@ -48,7 +48,7 @@ crates/
   smd-types/       IDs, revisions, paths, coordinates, and limits
   smd-text/        Persistent exact-source piece tree
   smd-markdown/    Exact-source parser and document views
-  smd-store/       SQLite configuration probe
+  smd-store/       Durable SQLite store, migrations, tickets, checkpoints, backup/GC
   smd-core/        Sequential transaction reference model
   smd-cli/         Inspection tools and demonstration
 spec/             Core/protocol/storage specifications and wire schemas
