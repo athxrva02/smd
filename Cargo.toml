@@ -17,8 +17,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-serde = { version = "=1.0.229", features = ["derive", "rc"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive", "rc"] }
+serde_json = "=1.0.157"
 uuid = { version = "=1.29.2", features = ["v4", "serde"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "backup"] }
