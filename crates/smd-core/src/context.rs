@@ -621,8 +621,10 @@ impl ContextManager {
         let mut deps = Vec::new();
 
         let selector = ScopeSelector::Document { document_id };
+        let handle = ScopeHandle::derive(snapshot.workspace_id, &selector);
+        catalog.register_scope(handle.clone(), selector.clone());
         let scope = ScopeDescriptor {
-            handle: ScopeHandle::derive(snapshot.workspace_id, &selector),
+            handle,
             selector,
             membership_revision: entry.membership_revision,
             content_revision: entry.source_revision,
@@ -689,6 +691,7 @@ impl ContextManager {
         let guard = self.begin_operation(context_id, principal, now_ms)?;
         let snapshot = Arc::clone(guard.snapshot());
         let handle = ScopeHandle::derive(snapshot.workspace_id, &selector);
+        catalog.register_scope(handle.clone(), selector.clone());
 
         let (membership_revision, content_revision) = match &selector {
             ScopeSelector::Workspace => (

@@ -2,6 +2,7 @@
 //! backed by `ArcSwap<WorkspaceSnapshot>`, W03 persistent maps/trees, and `DurableStore`
 //! (STORAGE.md §5).
 
+use crate::scope::{ScopeHandle, ScopeSelector};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use smd_markdown::{BlockKind, ParsedDocument};
 use smd_store::{DurableStore, StoreError};
@@ -384,6 +385,7 @@ pub struct CatalogStats {
 pub struct SnapshotCatalog {
     current: ArcSwap<WorkspaceSnapshot>,
     history: RwLock<BTreeMap<Sequence, Arc<WorkspaceSnapshot>>>,
+    scopes: RwLock<BTreeMap<ScopeHandle, ScopeSelector>>,
     max_cached_snapshots: usize,
     retention_floor: AtomicU64,
     warm_hits: AtomicUsize,
@@ -466,14 +468,36 @@ impl SnapshotCatalog {
         let mut history_map = BTreeMap::new();
         history_map.insert(head.sequence, Arc::clone(&head));
 
+        let mut scopes_map = BTreeMap::new();
+        scopes_map.insert(
+            ScopeHandle::derive(header.id, &ScopeSelector::Workspace),
+            ScopeSelector::Workspace,
+        );
+
         Ok(Self {
             current: ArcSwap::from(head),
             history: RwLock::new(history_map),
+            scopes: RwLock::new(scopes_map),
             max_cached_snapshots: max_cached_snapshots.max(1),
             retention_floor: AtomicU64::new(header.history_retention_sequence.get()),
             warm_hits: AtomicUsize::new(0),
             cold_loads: AtomicUsize::new(0),
         })
+    }
+
+    pub fn register_scope(&self, handle: ScopeHandle, selector: ScopeSelector) {
+        self.scopes
+            .write()
+            .expect("scope registry lock")
+            .insert(handle, selector);
+    }
+
+    pub fn resolve_scope(&self, handle: &ScopeHandle) -> Option<ScopeSelector> {
+        self.scopes
+            .read()
+            .expect("scope registry lock")
+            .get(handle)
+            .cloned()
     }
 
     /// Acquire a strong `Arc` to the latest published snapshot (never holds a short-lived guard).

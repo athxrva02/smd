@@ -5,7 +5,10 @@
 //! Source/index cloning and full parsing are deliberate reference-model costs.
 
 pub mod context;
+pub mod engine;
+pub mod events;
 mod operation;
+mod prepare;
 pub mod scope;
 pub mod snapshot;
 
@@ -13,6 +16,11 @@ pub use context::{
     BlockReadResult, ContextLease, ContextManager, ContextOpGuard, ContextOutlineItem,
     OutlineReadResult, RangeReadResult, SectionReadResult,
 };
+pub use engine::{
+    DurableCommitOutcome, DurableEngine, DurableProposalReceipt, EngineConfig, EngineFailpoint,
+    EngineFaultInjector,
+};
+pub use events::{EventCursor, EventLog, EventPage, InvalidationEvent};
 pub use operation::{DependencyKind, Operation, Precondition, ProposalRequest, Splice};
 pub use scope::{DependencyKey, FrozenReadSet, ScopeDescriptor, ScopeHandle, ScopeSelector};
 pub use snapshot::{
@@ -155,7 +163,8 @@ pub struct RetainedProposal {
     pub durable: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CommitStatus {
     Accepted,
     NoChange,
