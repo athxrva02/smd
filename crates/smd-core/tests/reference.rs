@@ -973,3 +973,39 @@ fn proposal_read_set_is_frozen_at_creation() {
     .unwrap();
     engine.commit(proposal.id, &proposal.commit_ticket).unwrap();
 }
+
+#[test]
+fn document_membership_covers_nested_sections_but_not_bodies() {
+    let mut engine = engine();
+    let doc = engine
+        .import("notes.md", "# A\n\nAlpha.\n\n# B\n\nBeta.\n")
+        .unwrap();
+    let before = engine.document(doc).unwrap();
+    let alpha = paragraph(&engine, doc, "Alpha");
+    let context = engine.open_context().unwrap();
+    commit(
+        &mut engine,
+        context,
+        vec![replace(doc, &alpha, "Alpha two.")],
+    )
+    .unwrap();
+    let edited = engine.document(doc).unwrap();
+    assert_eq!(edited.membership_revision, before.membership_revision);
+
+    let context = engine.open_context().unwrap();
+    commit(
+        &mut engine,
+        context,
+        vec![Operation::InsertSection {
+            document_id: doc,
+            expected_membership: edited.sections[1].membership_revision,
+            parent_section_id: Some(edited.sections[1].id),
+            before_section_id: None,
+            markdown: "## Nested\n\nNew.\n".into(),
+        }],
+    )
+    .unwrap();
+    let nested = engine.document(doc).unwrap();
+    assert_eq!(nested.sections.len(), 3);
+    assert_ne!(nested.membership_revision, edited.membership_revision);
+}
