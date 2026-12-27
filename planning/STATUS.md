@@ -77,6 +77,8 @@ The workspace has 152 tests (39 in `smd-core`: 30 reference-model tests, 4 snaps
 
 After W05, `DurableEngine` was corrected to advance `section.content` only when a section's own text, level, parent or child sections change, as `ReferenceEngine` already did for content. Previously any edit in a document advanced it for every section, so a section read was rejected after an unrelated edit elsewhere in that document.
 
+Both engines now advance document `scope.membership` when any section is added, removed, reordered, reparented or changes level. Previously only top-level sections counted, so a proposal based on an outline could commit after a nested section had been added. As a consequence, a top-level section insert or move is also rejected if a nested section was added after its expected membership revision. The workspace has 159 tests.
+
 ## Next increment
 
 Implement W06 (`smd-daemon`: owner lockfile, owner-only Unix socket framing, bounded worker/admission queues, snapshot cache eviction/reclamation, safe shutdown, health/metrics), followed by W07 (file projection and editor reconciliation) and W08 (CLI/RPC/MCP adapters wired to `DurableEngine`).

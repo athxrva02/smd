@@ -799,8 +799,8 @@ pub(crate) fn prepare_mutation(
 
         let references_changed =
             reference_signature(&old.parsed) != reference_signature(&new_parsed);
-        let membership_changed = outline_membership(&old.parsed, &old.block_order, None)
-            != outline_membership(&new_parsed, &new_block_ids, None);
+        let membership_changed = document_membership(&old.parsed, &old.block_order)
+            != document_membership(&new_parsed, &new_block_ids);
 
         let byte_splices = plan
             .edits
@@ -1425,8 +1425,8 @@ fn reidentify_blocks(
             old.parsed.source()[before.range.clone()] == parsed.source()[section.range.clone()]
                 && before.level == section.level
                 && before.parent_heading_id == section.parent.map(|local| new_ids[local])
-                && outline_membership(&old.parsed, &old.block_order, Some(id))
-                    == outline_membership(parsed, &new_ids, Some(id))
+                && outline_membership(&old.parsed, &old.block_order, id)
+                    == outline_membership(parsed, &new_ids, id)
         });
         blocks[section.heading].section_changed = !unchanged;
     }
@@ -1442,15 +1442,31 @@ fn reference_signature(parsed: &ParsedDocument) -> Vec<(String, String, Option<S
         .collect()
 }
 
-fn outline_membership(
+/// Every section in order with its parent and level. An outline read returns nested sections and
+/// filters them by level, so all three decide which sections belong to the document's outline.
+fn document_membership(
     parsed: &ParsedDocument,
     ids: &[BlockId],
-    parent: Option<BlockId>,
-) -> Vec<BlockId> {
+) -> Vec<(BlockId, Option<BlockId>, u8)> {
     parsed
         .sections()
         .iter()
-        .filter(|s| s.parent.map(|l| ids[l]) == parent)
+        .map(|section| {
+            (
+                ids[section.heading],
+                section.parent.map(|local| ids[local]),
+                section.level,
+            )
+        })
+        .collect()
+}
+
+/// Direct child sections of `parent`, in order.
+fn outline_membership(parsed: &ParsedDocument, ids: &[BlockId], parent: BlockId) -> Vec<BlockId> {
+    parsed
+        .sections()
+        .iter()
+        .filter(|s| s.parent.map(|l| ids[l]) == Some(parent))
         .map(|s| ids[s.heading])
         .collect()
 }

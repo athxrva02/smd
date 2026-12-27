@@ -1279,6 +1279,96 @@ fn interleave(engine: &DurableEngine, operation: Operation) {
     );
 }
 
+#[test]
+fn outline_read_rejects_a_section_nested_after_the_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = guard_engine(&dir.path().join("state.sqlite"));
+    let (policy, _) = create_doc(&engine, "seed", "policy.md", GUARDED);
+    let (runbook, _) = create_doc(&engine, "seed", "runbook.md", "# Run\n\nStep one.\n");
+
+    let reader = open(&engine, "reader");
+    let outline = engine
+        .read_outline(reader, "reader", policy, 6, 100)
+        .unwrap();
+    assert!(!outline.omitted);
+    let edit = replace_paragraph(&engine, runbook, "Step", "Step two.");
+
+    interleave(
+        &engine,
+        insert_under(&engine, policy, "Policy", "## Limits\n\nNever retry.\n"),
+    );
+    assert_eq!(
+        submit(&engine, "reader", reader, edit),
+        Err(ErrorKind::StaleRead)
+    );
+}
+
+/// Promoting an omitted heading keeps its ID and parent but adds it to a depth-limited outline.
+#[test]
+fn depth_limited_outline_read_rejects_a_heading_promoted_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = guard_engine(&dir.path().join("state.sqlite"));
+    let (policy, _) = create_doc(
+        &engine,
+        "seed",
+        "policy.md",
+        "# Policy\n\nIntro.\n\n#### Limits\n\nNever retry.\n",
+    );
+    let (runbook, _) = create_doc(&engine, "seed", "runbook.md", "# Run\n\nStep one.\n");
+
+    let reader = open(&engine, "reader");
+    let outline = engine
+        .read_outline(reader, "reader", policy, 2, 100)
+        .unwrap();
+    assert!(outline.omitted);
+    assert_eq!(outline.items.len(), 1);
+    let edit = replace_paragraph(&engine, runbook, "Step", "Step two.");
+
+    let limits = section_by_title(&engine, policy, "Limits");
+    let (block_id, expected_source, _) =
+        find_block_by_prefix(&engine, policy, BlockKind::Heading, "#### Limits");
+    interleave(
+        &engine,
+        Operation::ReplaceBlock {
+            document_id: policy,
+            block_id,
+            expected_source,
+            expected_kind: "heading".into(),
+            markdown: "## Limits".into(),
+        },
+    );
+    let promoted = section_by_title(&engine, policy, "Limits");
+    assert_eq!(promoted.heading_id, limits.heading_id);
+    assert_eq!(promoted.parent_heading_id, limits.parent_heading_id);
+    assert_eq!(
+        submit(&engine, "reader", reader, edit),
+        Err(ErrorKind::StaleRead)
+    );
+}
+
+#[test]
+fn outline_read_survives_a_body_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = guard_engine(&dir.path().join("state.sqlite"));
+    let (policy, _) = create_doc(&engine, "seed", "policy.md", GUARDED);
+    let (runbook, _) = create_doc(&engine, "seed", "runbook.md", "# Run\n\nStep one.\n");
+
+    let reader = open(&engine, "reader");
+    engine
+        .read_outline(reader, "reader", policy, 6, 100)
+        .unwrap();
+    let edit = replace_paragraph(&engine, runbook, "Step", "Step two.");
+
+    interleave(
+        &engine,
+        replace_paragraph(&engine, policy, "Beta body", "Beta revised."),
+    );
+    assert_eq!(
+        submit(&engine, "reader", reader, edit),
+        Ok(CommitStatus::Accepted)
+    );
+}
+
 /// Read section `read`, let another context change `changed`, then commit an unrelated edit.
 fn section_read_outcome(read: &str, changed: &str) -> Result<CommitStatus, ErrorKind> {
     let dir = tempfile::tempdir().unwrap();
