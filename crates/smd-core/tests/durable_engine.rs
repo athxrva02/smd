@@ -1174,3 +1174,211 @@ fn deterministic_scheduled_trace_matches_reference_engine_outcomes() {
     assert!(dur_d1_src.contains("Rule A v3."));
     assert!(dur_d1_src.contains("Rule B v2."));
 }
+
+const GUARDED: &str = "# Policy\n\nIntro.\n\n## Alpha\n\nAlpha body.\n\n### Detail\n\nDetail body.\n\n## Beta\n\nBeta body.\n";
+
+fn guard_engine(path: &std::path::Path) -> DurableEngine {
+    DurableEngine::create_with_sources(
+        path,
+        WorkspaceId::new(),
+        EngineConfig::default(),
+        ManualClock::new(10_000),
+        Box::new(DeterministicIds::new(7)),
+    )
+    .unwrap()
+}
+
+fn section_by_title(
+    engine: &DurableEngine,
+    doc: DocumentId,
+    title: &str,
+) -> smd_core::snapshot::SectionMeta {
+    let snapshot = engine.latest_snapshot().unwrap();
+    let loaded = engine.load_document(&snapshot, doc).unwrap();
+    loaded
+        .section_order
+        .iter()
+        .map(|id| loaded.sections.get(id).unwrap())
+        .find(|section| section.title == title)
+        .unwrap_or_else(|| panic!("section {title:?} not found"))
+        .clone()
+}
+
+fn open(engine: &DurableEngine, principal: &str) -> smd_types::ContextId {
+    engine
+        .open_context(principal, None, None, false)
+        .unwrap()
+        .0
+        .context_id
+}
+
+/// Propose and commit in one step, so that a stale dependency surfaces as the returned error.
+fn submit(
+    engine: &DurableEngine,
+    principal: &str,
+    context_id: smd_types::ContextId,
+    operation: Operation,
+) -> Result<CommitStatus, ErrorKind> {
+    let proposal = engine
+        .propose(
+            principal,
+            ProposalRequest {
+                context_id,
+                operations: vec![operation],
+                additional_preconditions: vec![],
+                parent_proposal_id: None,
+                proposal_ticket: None,
+            },
+        )
+        .map_err(|error| error.kind)?;
+    engine
+        .commit(principal, proposal.proposal_id, &proposal.commit_ticket)
+        .map(|outcome| outcome.status)
+        .map_err(|error| error.kind)
+}
+
+fn replace_paragraph(
+    engine: &DurableEngine,
+    document_id: DocumentId,
+    prefix: &str,
+    markdown: &str,
+) -> Operation {
+    let (block_id, expected_source, _) =
+        find_block_by_prefix(engine, document_id, BlockKind::Paragraph, prefix);
+    Operation::ReplaceBlock {
+        document_id,
+        block_id,
+        expected_source,
+        expected_kind: "paragraph".into(),
+        markdown: markdown.into(),
+    }
+}
+
+fn insert_under(
+    engine: &DurableEngine,
+    document_id: DocumentId,
+    parent: &str,
+    markdown: &str,
+) -> Operation {
+    let parent = section_by_title(engine, document_id, parent);
+    Operation::InsertSection {
+        document_id,
+        expected_membership: parent.membership_revision,
+        parent_section_id: Some(parent.heading_id),
+        before_section_id: None,
+        markdown: markdown.into(),
+    }
+}
+
+/// Commit `operation` from a second context while `reader` still holds its observations.
+fn interleave(engine: &DurableEngine, operation: Operation) {
+    let context = open(engine, "other");
+    assert_eq!(
+        submit(engine, "other", context, operation),
+        Ok(CommitStatus::Accepted)
+    );
+}
+
+/// Read section `read`, let another context change `changed`, then commit an unrelated edit.
+fn section_read_outcome(read: &str, changed: &str) -> Result<CommitStatus, ErrorKind> {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = guard_engine(&dir.path().join("state.sqlite"));
+    let (policy, _) = create_doc(&engine, "seed", "policy.md", GUARDED);
+    let (runbook, _) = create_doc(&engine, "seed", "runbook.md", "# Run\n\nStep one.\n");
+
+    let reader = open(&engine, "reader");
+    let section = section_by_title(&engine, policy, read);
+    engine
+        .read_section(reader, "reader", policy, section.heading_id)
+        .unwrap();
+    let edit = replace_paragraph(&engine, runbook, "Step", "Step two.");
+
+    interleave(
+        &engine,
+        replace_paragraph(&engine, policy, changed, "Replaced body."),
+    );
+    submit(&engine, "reader", reader, edit)
+}
+
+#[test]
+fn section_read_survives_an_edit_to_a_sibling_section() {
+    assert_eq!(
+        section_read_outcome("Alpha", "Beta body"),
+        Ok(CommitStatus::Accepted)
+    );
+    assert_eq!(
+        section_read_outcome("Beta", "Alpha body"),
+        Ok(CommitStatus::Accepted)
+    );
+}
+
+#[test]
+fn section_read_rejects_an_edit_inside_the_section_or_its_descendants() {
+    for (read, changed) in [
+        ("Alpha", "Alpha body"),
+        ("Alpha", "Detail body"),
+        ("Policy", "Beta body"),
+    ] {
+        assert_eq!(
+            section_read_outcome(read, changed),
+            Err(ErrorKind::StaleRead),
+            "read {read}, changed {changed}"
+        );
+    }
+}
+
+/// `section.content` must advance exactly when the text, level or parent of a section changes,
+/// and the stored value must match after a restart.
+#[test]
+fn section_revisions_advance_exactly_with_section_text_and_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    let engine = guard_engine(&path);
+    let (policy, _) = create_doc(&engine, "seed", "policy.md", GUARDED);
+
+    type Seen = std::collections::BTreeMap<BlockId, (Revision, u8, Option<BlockId>, String)>;
+    let observe = |engine: &DurableEngine| -> Seen {
+        let snapshot = engine.latest_snapshot().unwrap();
+        let loaded = engine.load_document(&snapshot, policy).unwrap();
+        loaded
+            .section_order
+            .iter()
+            .map(|id| {
+                let (meta, text) = loaded.read_section_source(*id).unwrap();
+                let shape = (meta.content_revision, meta.level, meta.parent_heading_id);
+                (*id, (shape.0, shape.1, shape.2, text.to_string()))
+            })
+            .collect()
+    };
+
+    let edits: [&dyn Fn() -> Operation; 4] = [
+        &|| replace_paragraph(&engine, policy, "Beta body", "Beta revised."),
+        &|| replace_paragraph(&engine, policy, "Detail body", "Detail revised, longer."),
+        &|| insert_under(&engine, policy, "Beta", "### Limits\n\nNever retry.\n"),
+        &|| replace_paragraph(&engine, policy, "Intro", "New intro."),
+    ];
+    for (step, edit) in edits.iter().enumerate() {
+        let before = observe(&engine);
+        interleave(&engine, edit());
+        let after = observe(&engine);
+        let mut unchanged = 0;
+        for (id, old) in &before {
+            let new = &after[id];
+            let same = (old.1, old.2, &old.3) == (new.1, new.2, &new.3);
+            assert_eq!(same, old.0 == new.0, "step {step}, section {:?}", old.3);
+            unchanged += usize::from(same);
+        }
+        assert!(unchanged > 0, "step {step} must leave some section alone");
+    }
+
+    let before = observe(&engine);
+    drop(engine);
+    let reopened = DurableEngine::open_with_sources(
+        &path,
+        EngineConfig::default(),
+        ManualClock::new(20_000),
+        Box::new(DeterministicIds::new(8)),
+    )
+    .unwrap();
+    assert_eq!(observe(&reopened), before);
+}

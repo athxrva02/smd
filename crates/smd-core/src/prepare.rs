@@ -59,6 +59,8 @@ pub(crate) struct PreparedBlock {
     pub is_new: bool,
     pub source_changed: bool,
     pub placement_changed: bool,
+    /// For an outline heading: its section's text, level, parent or children changed.
+    pub section_changed: bool,
     pub old_source_rev: Option<Revision>,
     pub old_placement_rev: Option<Revision>,
     pub old_section_rev: Option<Revision>,
@@ -855,6 +857,7 @@ pub(crate) fn prepare_mutation(
                     is_new: false,
                     source_changed: false,
                     placement_changed: false,
+                    section_changed: false,
                     old_source_rev: Some(m.source_revision),
                     old_placement_rev: Some(m.placement_revision),
                     old_section_rev: Some(m.section_revision),
@@ -943,6 +946,7 @@ pub(crate) fn prepare_mutation(
                 is_new: true,
                 source_changed: true,
                 placement_changed: true,
+                section_changed: true,
                 old_source_rev: None,
                 old_placement_rev: None,
                 old_section_rev: None,
@@ -1022,29 +1026,6 @@ pub(crate) fn finalize_document_change(
     let mut block_entries = Vec::with_capacity(change.blocks.len());
     let mut chk_blocks = Vec::with_capacity(change.blocks.len());
 
-    // Section-level content changes: determine which heading IDs cover changed ranges.
-    let changed_ranges: Vec<Range<usize>> = change
-        .blocks
-        .iter()
-        .filter(|b| b.is_new || b.source_changed || b.placement_changed)
-        .map(|b| b.range.clone())
-        .collect();
-    let heading_to_section: BTreeMap<BlockId, Range<usize>> = if change.is_delete {
-        BTreeMap::new()
-    } else {
-        change
-            .new_parsed
-            .sections()
-            .iter()
-            .filter_map(|s| {
-                change
-                    .blocks
-                    .get(s.heading)
-                    .map(|b| (b.id, s.range.clone()))
-            })
-            .collect()
-    };
-
     for b in &change.blocks {
         let b_src_rev = if b.is_new || b.source_changed {
             revision
@@ -1056,19 +1037,7 @@ pub(crate) fn finalize_document_change(
         } else {
             b.old_placement_rev.unwrap_or(revision)
         };
-        let b_sec_rev = if let Some(sec_range) = heading_to_section.get(&b.id) {
-            let section_touched = b.is_new
-                || b.source_changed
-                || b.placement_changed
-                || changed_ranges
-                    .iter()
-                    .any(|r| r.start < sec_range.end && r.end > sec_range.start);
-            if section_touched {
-                revision
-            } else {
-                b.old_section_rev.unwrap_or(revision)
-            }
-        } else if b.is_new || b.source_changed {
+        let b_sec_rev = if b.is_new || b.source_changed || b.section_changed {
             revision
         } else {
             b.old_section_rev.unwrap_or(revision)
@@ -1398,6 +1367,7 @@ fn reidentify_blocks(
                 is_new: false,
                 source_changed: !same_bytes,
                 placement_changed: false,
+                section_changed: false,
                 old_source_rev: Some(meta.source_revision),
                 old_placement_rev: Some(meta.placement_revision),
                 old_section_rev: Some(meta.section_revision),
@@ -1411,6 +1381,7 @@ fn reidentify_blocks(
                 is_new: true,
                 source_changed: true,
                 placement_changed: true,
+                section_changed: true,
                 old_source_rev: None,
                 old_placement_rev: None,
                 old_section_rev: None,
@@ -1443,6 +1414,21 @@ fn reidentify_blocks(
         {
             block.placement_changed = true;
         }
+    }
+
+    // Compare each section with its own previous text rather than intersecting changed blocks:
+    // enclosing blocks, the document root above all, overlap every section. The stored
+    // revision also guards the section's membership, so its direct children count as well.
+    for section in parsed.sections() {
+        let id = new_ids[section.heading];
+        let unchanged = old.sections.get(&id).is_some_and(|before| {
+            old.parsed.source()[before.range.clone()] == parsed.source()[section.range.clone()]
+                && before.level == section.level
+                && before.parent_heading_id == section.parent.map(|local| new_ids[local])
+                && outline_membership(&old.parsed, &old.block_order, Some(id))
+                    == outline_membership(parsed, &new_ids, Some(id))
+        });
+        blocks[section.heading].section_changed = !unchanged;
     }
 
     Ok((blocks, tombstoned))

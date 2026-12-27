@@ -75,6 +75,8 @@ All W05 contexts and atomic mutation engine outputs and exit checks are implemen
 
 The workspace has 152 tests (39 in `smd-core`: 30 reference-model tests, 4 snapshot/context tests, and 5 durable-engine/crash/concurrency/differential tests). `ReferenceEngine` remains untouched as the independent behavioral oracle.
 
+After W05, `DurableEngine` was corrected to advance `section.content` only when a section's own text, level, parent or child sections change, as `ReferenceEngine` already did for content. Previously any edit in a document advanced it for every section, so a section read was rejected after an unrelated edit elsewhere in that document.
+
 ## Next increment
 
 Implement W06 (`smd-daemon`: owner lockfile, owner-only Unix socket framing, bounded worker/admission queues, snapshot cache eviction/reclamation, safe shutdown, health/metrics), followed by W07 (file projection and editor reconciliation) and W08 (CLI/RPC/MCP adapters wired to `DurableEngine`).
